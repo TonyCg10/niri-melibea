@@ -2672,6 +2672,7 @@ mod tests {
                     on_xdg_activate: Some(
                         Ignore,
                     ),
+                    grab_mouse_when_focused: None,
                     floating: None,
                     min_width: None,
                     min_height: None,

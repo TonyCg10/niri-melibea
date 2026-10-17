@@ -48,6 +48,8 @@ pub struct WindowRule {
     pub settle_ms: Option<u16>,
     #[knuffel(child, unwrap(argument))]
     pub on_xdg_activate: Option<OnXdgActivate>,
+    #[knuffel(child, unwrap(argument))]
+    pub grab_mouse_when_focused: Option<bool>,
 
     // Rules applied dynamically.
     /// Whether the window belongs in the floating layer.
