@@ -45,9 +45,10 @@ The window's transient family goes with it, as with the minimize action.
 
 ### Pull cue
 
-While a window is being moved, a `minimize-drop-zone` is configured, the overview is closed, and the move did not begin in the overview, the moved window shrinks and dims as the pointer nears the zone's corner.
+A window you are moving shrinks and dims as the pointer nears the zone's corner.
+The cue is off while the overview is open and for a move that began in the overview.
 
-Let `d` be the pointer's distance to the corner in logical pixels, and `r` the zone's `radius`. Then:
+With `d` the pointer's distance to the corner in logical pixels and `r` the zone's `radius`:
 
 - `t = clamp((r + 240 - d) / 300, 0, 1)`
 - scale: `1 - 0.6 t`
