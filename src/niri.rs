@@ -337,6 +337,11 @@ pub struct Niri {
     /// `keyboard_focus` is `Layout { surface: None }`, so that it still counts as focused.
     pub focused_window: Option<WlSurface>,
     pub layer_shell_on_demand_focus: Option<LayerSurface>,
+    /// Id of the window whose interactive move last ended by minimizing it in the drop zone.
+    ///
+    /// Set when such a drop happens and never otherwise, so a move that ended while this does not
+    /// name its window ended normally. Whoever reports the end of moves reads and clears it.
+    pub interactive_move_minimized_window: Option<u64>,
     pub idle_inhibiting_surfaces: HashSet<WlSurface>,
     pub is_fdo_idle_inhibited: Arc<AtomicBool>,
     pub keyboard_shortcuts_inhibiting_surfaces: HashMap<WlSurface, KeyboardShortcutsInhibitor>,
@@ -2618,6 +2623,7 @@ impl Niri {
             keyboard_focus: KeyboardFocus::Layout { surface: None },
             focused_window: None,
             layer_shell_on_demand_focus: None,
+            interactive_move_minimized_window: None,
             idle_inhibiting_surfaces: HashSet::new(),
             is_fdo_idle_inhibited: Arc::new(AtomicBool::new(false)),
             keyboard_shortcuts_inhibiting_surfaces: HashMap::new(),

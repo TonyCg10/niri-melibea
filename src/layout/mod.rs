@@ -408,6 +408,8 @@ pub struct Options {
     pub overview: niri_config::Overview,
     pub blur: niri_config::Blur,
     pub suspend: niri_config::Suspend,
+    /// Corner where releasing an interactive move minimizes the window; `None` turns it off.
+    pub minimize_drop_zone: Option<niri_config::MinimizeDropZone>,
     // Debug flags.
     pub disable_resize_throttling: bool,
     pub disable_transactions: bool,
@@ -837,6 +839,7 @@ impl Options {
             overview: config.overview,
             blur: config.blur,
             suspend: config.suspend,
+            minimize_drop_zone: config.minimize_drop_zone,
             disable_resize_throttling: config.debug.disable_resize_throttling,
             disable_transactions: config.debug.disable_transactions,
             deactivate_unfocused_windows: config.debug.deactivate_unfocused_windows,
@@ -3214,10 +3217,19 @@ impl<W: LayoutElement> Layout<W> {
     pub fn advance_animations(&mut self) {
         let _span = tracy_client::span!("Layout::advance_animations");
 
+        // The drop zone overlaps the trigger strips of the edge gestures, and a view that scrolls
+        // or a workspace that switches under the hand would spoil the drop.
+        let in_drop_zone = self.interactive_move_in_drop_zone();
+
         let mut dnd_scroll = None;
         let mut is_dnd = false;
         if let Some(dnd) = &self.dnd {
-            dnd_scroll = Some((dnd.output.clone(), dnd.pointer_pos_within_output, true));
+            dnd_scroll = Some((
+                dnd.output.clone(),
+                dnd.pointer_pos_within_output,
+                true,
+                false,
+            ));
             is_dnd = true;
         }
 
@@ -3229,6 +3241,7 @@ impl<W: LayoutElement> Layout<W> {
                     move_.output.clone(),
                     move_.pointer_pos_within_output,
                     !move_.is_floating,
+                    in_drop_zone,
                 ));
             }
         }
@@ -3236,12 +3249,15 @@ impl<W: LayoutElement> Layout<W> {
         let is_overview_open = self.overview_open;
 
         // Scroll the view if needed.
-        if let Some((output, pos_within_output, is_scrolling)) = dnd_scroll {
+        if let Some((output, pos_within_output, is_scrolling, quiet)) = dnd_scroll {
             if let Some(mon) = self.monitor_for_output_mut(&output) {
                 let mut scrolled = false;
 
                 let zoom = mon.overview_zoom();
-                scrolled |= mon.dnd_scroll_gesture_scroll(pos_within_output, 1. / zoom);
+                // A zero speed reads as a pointer outside the trigger strips: the gestures stay
+                // ready, a countdown in progress is cancelled and none starts.
+                let speed = if quiet { 0. } else { 1. / zoom };
+                scrolled |= mon.dnd_scroll_gesture_scroll(pos_within_output, speed);
 
                 if is_scrolling {
                     if let Some((ws, geo)) = mon.workspace_under(pos_within_output) {
@@ -3254,8 +3270,7 @@ impl<W: LayoutElement> Layout<W> {
                         // As far as the DnD scroll gesture is concerned, the workspace spans across
                         // the whole monitor horizontally.
                         let ws_pos = Point::from((0., geo.loc.y));
-                        scrolled |=
-                            ws.dnd_scroll_gesture_scroll(pos_within_output - ws_pos, 1. / zoom);
+                        scrolled |= ws.dnd_scroll_gesture_scroll(pos_within_output - ws_pos, speed);
                     }
                 }
 
@@ -5111,6 +5126,86 @@ impl<W: LayoutElement> Layout<W> {
         };
 
         Some((&move_.output, move_.pointer_pos_within_output))
+    }
+
+    /// True while a move in `Moving` state has its pointer inside the configured drop zone of the
+    /// output under it and the overview is closed.
+    ///
+    /// Computed from live state, so opening the overview, reloading the config without the zone
+    /// or losing the output turns it off at once, without waiting for a pointer motion.
+    pub fn interactive_move_in_drop_zone(&self) -> bool {
+        let Some(zone) = &self.options.minimize_drop_zone else {
+            return false;
+        };
+        if self.overview_open {
+            return false;
+        }
+        let Some((output, pos)) = self.interactive_move_pointer() else {
+            return false;
+        };
+        let Some(mon) = self.monitor_for_output(output) else {
+            return false;
+        };
+
+        drop_zone::contains(zone, mon.view_size(), pos)
+    }
+
+    /// Windows that would leave the visible layout if the move of `window` ended by minimizing.
+    ///
+    /// The same family as [`Self::minimization_family`], which refuses while a move exists. Empty
+    /// unless `window` is the window of a move in `Moving` state.
+    pub fn interactive_move_minimization_family(&self, window: &W::Id) -> Vec<W::Id> {
+        let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move else {
+            return Vec::new();
+        };
+        if move_.tile.window().id() != window {
+            return Vec::new();
+        }
+
+        self.visible_family(window)
+            .map(|(family, _)| family)
+            .unwrap_or_default()
+    }
+
+    /// How the window of a move dropped in the zone travels while it minimizes.
+    ///
+    /// Toward the zone's anchor on the output under the pointer, in the space of the workspace
+    /// under the pointer, which is where the close animation of the moved tile is drawn. An
+    /// anchor that misses the output gives [`ResolvedTransition::Generic`], as does a move that
+    /// has no zone to drop in.
+    pub fn interactive_move_drop_transition(&self) -> ResolvedTransition {
+        let Some(zone) = &self.options.minimize_drop_zone else {
+            return ResolvedTransition::Generic;
+        };
+        let Some((output, pos)) = self.interactive_move_pointer() else {
+            return ResolvedTransition::Generic;
+        };
+        let Some(mon) = self.monitor_for_output(output) else {
+            return ResolvedTransition::Generic;
+        };
+        let Some((_, workspace_geo)) = mon.workspace_under(pos) else {
+            return ResolvedTransition::Generic;
+        };
+
+        // Resolve it like a shell-supplied anchor, so the same rules decide whether it is usable.
+        let rect = drop_zone::anchor(zone, mon.view_size());
+        let transition = WindowTransition::Anchored {
+            anchor: niri_ipc::BubbleAnchor {
+                output: mon.output_name().clone(),
+                x: rect.loc.x,
+                y: rect.loc.y,
+                width: rect.size.w,
+                height: rect.size.h,
+            },
+        };
+        window_transition::resolve(
+            Some(&transition),
+            window_transition::OutputContext {
+                window_output: mon.output_name(),
+                output_size: mon.view_size(),
+                workspace_geo,
+            },
+        )
     }
 
     pub fn interactive_move_is_moving_above_output(&self, output: &Output) -> bool {

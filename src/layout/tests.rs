@@ -4814,6 +4814,260 @@ fn interactive_move_pointer_is_the_output_local_pointer_of_a_moving_window() {
     assert_eq!(pos, Point::from((37., 695.)));
 }
 
+fn test_drop_zone() -> niri_config::MinimizeDropZone {
+    niri_config::MinimizeDropZone {
+        corner: niri_config::DropZoneCorner::BottomLeft,
+        radius: 200.,
+        anchor: niri_config::DropZoneAnchor {
+            x: 65.,
+            y: -105.,
+            width: 40.,
+            height: 40.,
+        },
+    }
+}
+
+fn drop_zone_options() -> Options {
+    Options {
+        minimize_drop_zone: Some(test_drop_zone()),
+        ..Default::default()
+    }
+}
+
+/// Moves the pointer of the ongoing move of `window` on output 1, without a drag delta.
+fn move_pointer(layout: &mut Layout<TestWindow>, window: usize, px: f64, py: f64) {
+    check_ops_on_layout(
+        layout,
+        [Op::InteractiveMoveUpdate {
+            window,
+            dx: 0.,
+            dy: 0.,
+            output_idx: 1,
+            px,
+            py,
+        }],
+    );
+}
+
+fn advance_ms(layout: &mut Layout<TestWindow>, msec: i32, times: usize) {
+    for _ in 0..times {
+        check_ops_on_layout(layout, [Op::AdvanceAnimations { msec_delta: msec }]);
+    }
+}
+
+fn active_view_offset(layout: &Layout<TestWindow>) -> f64 {
+    layout
+        .active_workspace()
+        .unwrap()
+        .scrolling()
+        .view_offset()
+        .current()
+}
+
+fn four_columns_with_drop_zone() -> Layout<TestWindow> {
+    check_ops_with_options(
+        drop_zone_options(),
+        [
+            Op::AddOutput(1),
+            Op::AddWindow {
+                params: TestWindowParams::new(1),
+            },
+            Op::AddWindow {
+                params: TestWindowParams::new(2),
+            },
+            Op::AddWindow {
+                params: TestWindowParams::new(3),
+            },
+            Op::AddWindow {
+                params: TestWindowParams::new(4),
+            },
+        ],
+    )
+}
+
+#[test]
+fn pointer_in_the_drop_zone_sets_the_flag_and_leaving_clears_it() {
+    let mut layout = four_columns_with_drop_zone();
+    assert!(!layout.interactive_move_in_drop_zone());
+
+    drag_window(&mut layout, 2, 50., 700.);
+    assert!(layout.interactive_move_in_drop_zone());
+
+    move_pointer(&mut layout, 2, 400., 300.);
+    assert!(!layout.interactive_move_in_drop_zone());
+
+    move_pointer(&mut layout, 2, 50., 700.);
+    assert!(layout.interactive_move_in_drop_zone());
+
+    // The overview turns the zone off at once, without a pointer motion.
+    check_ops_on_layout(&mut layout, [Op::ToggleOverview]);
+    assert!(!layout.interactive_move_in_drop_zone());
+    move_pointer(&mut layout, 2, 50., 700.);
+    assert!(!layout.interactive_move_in_drop_zone());
+}
+
+#[test]
+fn a_move_below_the_drag_threshold_is_not_in_the_drop_zone() {
+    let mut layout = four_columns_with_drop_zone();
+    check_ops_on_layout(
+        &mut layout,
+        [
+            Op::InteractiveMoveBegin {
+                window: 2,
+                output_idx: 1,
+                px: 50.,
+                py: 700.,
+            },
+            Op::InteractiveMoveUpdate {
+                window: 2,
+                dx: 1.,
+                dy: 1.,
+                output_idx: 1,
+                px: 50.,
+                py: 700.,
+            },
+        ],
+    );
+    assert!(!layout.interactive_move_in_drop_zone());
+}
+
+#[test]
+fn without_a_configured_zone_the_corner_is_not_a_drop_zone() {
+    let mut layout = three_columns();
+    drag_window(&mut layout, 2, 10., 710.);
+    assert!(!layout.interactive_move_in_drop_zone());
+}
+
+#[test]
+fn a_config_reload_without_the_zone_clears_the_flag_and_the_move_ends_normally() {
+    let mut layout = four_columns_with_drop_zone();
+    drag_window(&mut layout, 2, 50., 700.);
+    assert!(layout.interactive_move_in_drop_zone());
+
+    // UpdateConfig builds options from defaults, which have no zone.
+    check_ops_on_layout(
+        &mut layout,
+        [Op::UpdateConfig {
+            layout_config: Box::default(),
+        }],
+    );
+    assert!(!layout.interactive_move_in_drop_zone());
+
+    check_ops_on_layout(&mut layout, [Op::InteractiveMoveEnd { window: 2 }]);
+    assert!(layout.has_window(&2));
+    assert!(layout.minimized_windows().next().is_none());
+}
+
+#[test]
+fn a_removed_output_under_the_pointer_is_not_a_drop_zone() {
+    let mut layout = check_ops_with_options(
+        drop_zone_options(),
+        [
+            Op::AddOutput(1),
+            Op::AddOutput(2),
+            Op::AddWindow {
+                params: TestWindowParams::new(1),
+            },
+        ],
+    );
+    drag_window(&mut layout, 1, 50., 700.);
+    assert!(layout.interactive_move_in_drop_zone());
+
+    check_ops_on_layout(&mut layout, [Op::RemoveOutput(1)]);
+    assert!(!layout.interactive_move_in_drop_zone());
+
+    check_ops_on_layout(&mut layout, [Op::InteractiveMoveEnd { window: 1 }]);
+    assert!(layout.has_window(&1));
+    assert!(layout.minimized_windows().next().is_none());
+}
+
+#[test]
+fn edge_gestures_do_not_start_inside_the_drop_zone() {
+    // (10, 700) is inside both the zone and the dnd-edge-view-scroll strip on the left.
+    let mut layout = four_columns_with_drop_zone();
+    drag_window(&mut layout, 4, 10., 700.);
+    assert!(layout.interactive_move_in_drop_zone());
+    let before = active_view_offset(&layout);
+    advance_ms(&mut layout, 50, 10);
+    assert_eq!(active_view_offset(&layout), before);
+
+    // Control: the same strip outside the zone scrolls the view.
+    let mut layout = four_columns_with_drop_zone();
+    drag_window(&mut layout, 4, 10., 300.);
+    assert!(!layout.interactive_move_in_drop_zone());
+    let before = active_view_offset(&layout);
+    advance_ms(&mut layout, 50, 10);
+    assert_ne!(active_view_offset(&layout), before);
+}
+
+#[test]
+fn entering_the_drop_zone_cancels_a_pending_edge_scroll() {
+    let mut layout = four_columns_with_drop_zone();
+    drag_window(&mut layout, 4, 10., 300.);
+    let before = active_view_offset(&layout);
+
+    // Count down part of the default 100 ms delay in the strip, outside the zone.
+    advance_ms(&mut layout, 30, 2);
+    assert_eq!(active_view_offset(&layout), before);
+
+    move_pointer(&mut layout, 4, 10., 700.);
+    advance_ms(&mut layout, 50, 10);
+    assert_eq!(active_view_offset(&layout), before);
+
+    // Back in the strip outside the zone the delay starts over: nothing moves before it ends.
+    move_pointer(&mut layout, 4, 10., 300.);
+    advance_ms(&mut layout, 30, 2);
+    assert_eq!(active_view_offset(&layout), before);
+    advance_ms(&mut layout, 50, 4);
+    assert_ne!(active_view_offset(&layout), before);
+}
+
+#[test]
+fn the_drop_family_of_a_moved_window_is_its_minimization_family() {
+    let mut child = TestWindowParams::new(2);
+    child.parent_id = Some(1);
+    let mut layout = check_ops_with_options(
+        drop_zone_options(),
+        [
+            Op::AddOutput(1),
+            Op::AddWindow {
+                params: TestWindowParams::new(1),
+            },
+            Op::AddWindow { params: child },
+            Op::AddWindow {
+                params: TestWindowParams::new(3),
+            },
+        ],
+    );
+    assert_eq!(layout.minimization_family(&1), vec![1, 2]);
+    assert!(layout.interactive_move_minimization_family(&1).is_empty());
+
+    drag_window(&mut layout, 1, 50., 700.);
+    assert_eq!(layout.interactive_move_minimization_family(&1), vec![1, 2]);
+    assert!(layout.interactive_move_minimization_family(&3).is_empty());
+    // The bind path still refuses during a move.
+    assert!(layout.minimization_family(&3).is_empty());
+}
+
+#[test]
+fn the_drop_transition_travels_to_the_zone_anchor_in_workspace_space() {
+    let mut layout = four_columns_with_drop_zone();
+    assert_eq!(
+        layout.interactive_move_drop_transition(),
+        ResolvedTransition::Generic
+    );
+
+    drag_window(&mut layout, 2, 50., 700.);
+    // 1280×720 output: the anchor sits at (65, 720 - 105); the workspace fills the output.
+    assert_eq!(
+        layout.interactive_move_drop_transition(),
+        ResolvedTransition::Anchored(Rectangle::new(
+            Point::from((65., 615.)),
+            Size::from((40., 40.))
+        ))
+    );
+}
+
 fn parent_id_causes_loop(layout: &Layout<TestWindow>, id: usize, mut parent_id: usize) -> bool {
     if parent_id == id {
         return true;
