@@ -215,12 +215,12 @@ impl ClosingWindow {
         scale: Scale<f64>,
         push: &mut dyn FnMut(ClosingWindowRenderElement),
     ) {
-        // Only an anchored travel draws a second, blurred picture, under the sharp one.
+        // Only an anchored travel draws a second, blurred picture, over the sharp one.
         if let Some((sharp, blurred)) = self.render_travel(ctx.target, view_rect, scale) {
-            push(sharp);
             if let Some(blurred) = blurred {
                 push(blurred);
             }
+            push(sharp);
             return;
         }
 
@@ -360,7 +360,7 @@ impl ClosingWindow {
     }
 
     /// Renders one frame of an anchored trajectory, or `None` without one or while waiting for
-    /// its transaction: the sharp picture, and the blurred one to draw under it.
+    /// its transaction: the sharp picture, and the blurred one to draw over it.
     ///
     /// The bubble rectangle is view-local, while `self.pos` is content-space, so the window
     /// endpoint is converted the same way the ordinary close path converts it. That keeps the

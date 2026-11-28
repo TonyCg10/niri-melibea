@@ -1,4 +1,5 @@
 use core::f64;
+use std::mem;
 use std::rc::Rc;
 
 use niri_config::utils::MergeWith as _;
@@ -879,7 +880,12 @@ impl<W: LayoutElement> Tile<W> {
 
     /// Sets the opacity the drop zone's pull gives the moved tile; 1 means none.
     pub fn set_pull_alpha(&mut self, alpha: f64) {
-        self.pull_alpha = alpha.clamp(0., 1.);
+        let alpha = alpha.clamp(0., 1.);
+        if alpha == 1. && self.pull_alpha < 1. {
+            // The pull is over: free its texture.
+            self.pull_offscreen = OffscreenBuffer::default();
+        }
+        self.pull_alpha = alpha;
     }
 
     pub fn pull_alpha(&self) -> f64 {
@@ -901,11 +907,13 @@ impl<W: LayoutElement> Tile<W> {
         self.pull_alpha = alpha.clamp(0., 1.);
         let from = self.render_alpha();
         self.pull_alpha = 1.;
+        // The pull's texture goes to the alpha animation if there is one, else it is freed.
+        let pull_offscreen = mem::take(&mut self.pull_offscreen);
         if from < 1. {
             let offscreen = self
                 .alpha_animation
                 .take()
-                .map_or_else(OffscreenBuffer::default, |alpha| alpha.offscreen);
+                .map_or(pull_offscreen, |alpha| alpha.offscreen);
             self.alpha_animation = Some(AlphaAnimation {
                 anim: Animation::new(self.clock.clone(), from, 1., 0., config),
                 hold_after_done: false,
@@ -1672,10 +1680,25 @@ impl<W: LayoutElement> Tile<W> {
 
     pub fn render<R: NiriRenderer>(
         &self,
+        ctx: RenderCtx<R>,
+        location: Point<f64, Logical>,
+        xray_pos: XrayPos,
+        focus_ring: bool,
+        push: &mut dyn FnMut(TileRenderElement<R>),
+    ) {
+        self.render_impl(ctx, location, xray_pos, focus_ring, true, push);
+    }
+
+    /// `travel_blur` allows the travelling open animation to draw its blurred picture. Snapshots
+    /// turn it off: the blurred picture is cached per render target, and a snapshot renders
+    /// variants (blocked-out background) under a target that already holds a different picture.
+    fn render_impl<R: NiriRenderer>(
+        &self,
         mut ctx: RenderCtx<R>,
         location: Point<f64, Logical>,
         xray_pos: XrayPos,
         focus_ring: bool,
+        travel_blur: bool,
         push: &mut dyn FnMut(TileRenderElement<R>),
     ) {
         let _span = tracy_client::span!("Tile::render");
@@ -1749,13 +1772,15 @@ impl<W: LayoutElement> Tile<W> {
                 scale,
                 tile_alpha,
                 render_scale,
+                travel_blur,
             ) {
                 Ok((elem, blurred, data)) => {
                     self.window().set_offscreen_data(Some(data));
-                    push(elem.into());
+                    // The blurred picture is drawn over the sharp one, so it goes first.
                     if let Some(blurred) = blurred {
                         push(blurred.into());
                     }
+                    push(elem.into());
                     pushed = true;
                 }
                 Err(err) => {
@@ -1821,7 +1846,7 @@ impl<W: LayoutElement> Tile<W> {
         let _span = tracy_client::span!("Tile::render_snapshot");
 
         let mut contents = Vec::new();
-        self.render(
+        self.render_impl(
             RenderCtx {
                 target: RenderTarget::Output,
                 renderer,
@@ -1829,6 +1854,7 @@ impl<W: LayoutElement> Tile<W> {
             },
             Point::from((0., 0.)),
             xray_pos,
+            false,
             false,
             &mut |elem| contents.push(elem),
         );
@@ -1872,7 +1898,7 @@ impl<W: LayoutElement> Tile<W> {
                 xray.backdrop[output_idx] = screencast_backdrop.clone().unwrap();
 
                 let mut contents = Vec::new();
-                self.render(
+                self.render_impl(
                     RenderCtx {
                         target: RenderTarget::Output,
                         renderer,
@@ -1880,6 +1906,7 @@ impl<W: LayoutElement> Tile<W> {
                     },
                     Point::from((0., 0.)),
                     xray_pos,
+                    false,
                     false,
                     &mut |elem| contents.push(elem),
                 );
@@ -1892,7 +1919,7 @@ impl<W: LayoutElement> Tile<W> {
 
         // A bit of a hack to render blocked out as for screencast, but I think it's fine here.
         let mut blocked_out_contents = Vec::new();
-        self.render(
+        self.render_impl(
             RenderCtx {
                 target: RenderTarget::Screencast,
                 renderer,
@@ -1900,6 +1927,7 @@ impl<W: LayoutElement> Tile<W> {
             },
             Point::from((0., 0.)),
             xray_pos,
+            false,
             false,
             &mut |elem| blocked_out_contents.push(elem),
         );

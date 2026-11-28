@@ -91,7 +91,7 @@ impl OpenAnimation {
     }
 
     /// Renders the opening window: its element, and for an anchored restore the blurred picture
-    /// to draw under it.
+    /// to draw over it.
     // We can't depend on view_rect here, because the result of window opening can be snapshot and
     // then rendered elsewhere.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -107,6 +107,9 @@ impl OpenAnimation {
         // The scale rule's factor, which only the travelling path applies itself. See
         // `travel_transform()`.
         render_scale: f64,
+        // Whether the travelling path may draw its blurred picture. Snapshots pass `false`: the
+        // cache below is per target, and a snapshot variant must not read or fill it.
+        travel_blur: bool,
     ) -> anyhow::Result<(
         OpeningWindowRenderElement,
         Option<OpeningWindowRenderElement>,
@@ -126,7 +129,9 @@ impl OpenAnimation {
             let travel_alpha = clamped_progress * f64::from(alpha);
             // The window sharpens as it leaves the anchor.
             let mix = travel_blur_mix(1. - clamped_progress);
-            let blurred = self.blurred(renderer, target, &elem, scale);
+            let blurred = travel_blur
+                .then(|| self.blurred(renderer, target, &elem, scale))
+                .flatten();
             let (sharp_alpha, blurred_alpha) = match blurred {
                 Some(_) => travel_cross_fade(travel_alpha, mix),
                 None => (travel_alpha, 0.),

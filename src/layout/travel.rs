@@ -95,18 +95,18 @@ pub fn travel_blur_mix(p_toward_anchor: f64) -> f64 {
 }
 
 /// Alphas of the sharp and the blurred picture of a window travelling at `alpha` with blur mix
-/// `mix`, the sharp one drawn over the blurred one.
+/// `mix`, the blurred one drawn over the sharp one.
 ///
-/// The sharp picture gets `alpha * (1 - mix)`. Drawing the blurred one under it at plain
-/// `alpha * mix` would leave an opaque window at `alpha * (1 - mix * (1 - alpha * (1 - mix)))`,
-/// more see-through mid-way than the fade alone makes it. Dividing by what the sharp picture
-/// leaves uncovered keeps the coverage at exactly `alpha` and the colour at
-/// `alpha * ((1 - mix) * sharp + mix * blurred)` wherever the sharp picture is opaque.
+/// The blurred picture gets `alpha * mix`, so the blurred fringe outside the window follows the
+/// mix and starts from nothing at the window end. The sharp one gets `alpha * (1 - mix)` divided
+/// by what the blurred picture leaves uncovered, which keeps the coverage at exactly `alpha` and
+/// the colour at `alpha * ((1 - mix) * sharp + mix * blurred)` wherever the sharp picture is
+/// opaque. Everything is continuous at `mix = 0`.
 pub fn travel_cross_fade(alpha: f64, mix: f64) -> (f64, f64) {
-    let sharp = alpha * (1. - mix);
-    let uncovered = 1. - sharp;
-    let blurred = if uncovered > 0. {
-        (alpha * mix / uncovered).clamp(0., 1.)
+    let blurred = alpha * mix;
+    let uncovered = 1. - blurred;
+    let sharp = if uncovered > 0. {
+        (alpha * (1. - mix) / uncovered).clamp(0., 1.)
     } else {
         0.
     };
@@ -198,14 +198,24 @@ mod tests {
         for alpha in [1., 0.75, 0.5, 0.1, 0.] {
             for mix in [0., 0.25, 0.5, 0.75, 1.] {
                 let (sharp, blurred) = travel_cross_fade(alpha, mix);
-                // The sharp picture is drawn over the blurred one.
-                let coverage = sharp + blurred * (1. - sharp);
+                // The blurred picture is drawn over the sharp one.
+                let coverage = blurred + sharp * (1. - blurred);
                 assert!((coverage - alpha).abs() < 1e-9, "{alpha} {mix}: {coverage}");
-                assert!((sharp - alpha * (1. - mix)).abs() < 1e-9);
-                assert!((0. ..=1.).contains(&blurred));
+                assert!((blurred - alpha * mix).abs() < 1e-9);
+                assert!((0. ..=1.).contains(&sharp));
             }
         }
         assert_eq!(travel_cross_fade(1., 0.), (1., 0.));
         assert_eq!(travel_cross_fade(0.6, 1.), (0., 0.6));
+        assert_eq!(travel_cross_fade(1., 1.), (0., 1.));
+    }
+
+    #[test]
+    fn the_cross_fade_is_continuous_at_the_window_end() {
+        for alpha in [1., 0.6] {
+            let (sharp, blurred) = travel_cross_fade(alpha, 1e-6);
+            assert!(blurred < 1e-5, "{blurred}");
+            assert!((sharp - alpha).abs() < 1e-5, "{sharp}");
+        }
     }
 }
