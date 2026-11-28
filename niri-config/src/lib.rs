@@ -560,8 +560,10 @@ impl Config {
     ///
     /// Called once per config load. Rendering ignores the falloff in this case.
     fn warn_half_set_falloff(&self) {
-        let layer = self.layer_rules.iter().map(|r| &r.background_effect);
-        let window = self.window_rules.iter().map(|r| &r.background_effect);
+        let layer = self.layer_rules.iter();
+        let layer = layer.flat_map(|r| [&r.background_effect, &r.popups.background_effect]);
+        let window = self.window_rules.iter();
+        let window = window.flat_map(|r| [&r.background_effect, &r.popups.background_effect]);
         if layer.chain(window).any(|e| e.falloff_half_set()) {
             warn!(
                 "background-effect: falloff-inner and falloff-outer must be set together; ignoring"
