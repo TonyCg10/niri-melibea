@@ -7,7 +7,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{io, mem};
 
 use anyhow::{anyhow, bail, ensure, Context};
@@ -378,6 +378,16 @@ struct Surface {
     gamma_props: Option<GammaProps>,
     /// Gamma change to apply upon session resume.
     pending_gamma_change: Option<Option<Vec<u16>>>,
+    /// Since when a mode change is held because the connector lost its EDID for a moment.
+    edid_hold_since: Option<Instant>,
+    /// Since when page flips have been failing, or since the last recovery attempt.
+    flip_failing_since: Option<Instant>,
+    /// Since when the connector has been gone while the surface waits for it to come back;
+    /// see [`DISCONNECT_HOLD`].
+    gone_since: Option<Instant>,
+    /// Whether to put the gamma table back after the next frame that reaches the screen, because
+    /// a modeset is due and the driver may drop the table with it.
+    gamma_restore_pending: bool,
     /// Tracy frame that goes from vblank to vblank.
     vblank_frame: Option<tracy_client::Frame>,
     /// Frame name for the VBlank frame.
@@ -392,6 +402,48 @@ struct Surface {
 pub struct SurfaceDmabufFeedback {
     pub render: DmabufFeedback,
     pub scanout: DmabufFeedback,
+}
+
+/// How long an output outlives its disconnected connector. DP links and some monitors drop
+/// for well under a second after a resume; removing the output would move every window.
+const DISCONNECT_HOLD: Duration = Duration::from_secs(2);
+
+/// How long page flips keep failing before a surface re-reads the kernel's state, and the least
+/// time between two such attempts.
+const FLIP_FAILURE_RESET_AFTER: Duration = Duration::from_secs(1);
+
+/// How often an output whose page flips fail is redrawn, so it recovers on a still desktop too.
+const FLIP_RETRY_INTERVAL: Duration = Duration::from_millis(250);
+
+impl Surface {
+    /// Brings a held surface back once its connector returns.
+    fn resume_after_hold(&mut self) {
+        debug!("held connector is back: {:?}", self.name.connector);
+        self.gone_since = None;
+        // The CRTC may be off, and a frame queued before the connector left may never get its
+        // vblank. Drop both so the next frame does a full modeset.
+        if let Err(err) = self.compositor.reset_state() {
+            warn!("error resetting DrmCompositor state: {err:?}");
+        }
+        if let Err(err) = self.compositor.clear() {
+            warn!("error clearing drm surface: {err:?}");
+            // clear() kept the frame in flight; forget it, or later frames only queue up.
+            if let Err(err) = self.compositor.frame_submitted() {
+                warn!("error dropping the pending frame: {err}");
+            }
+        }
+        self.compositor.reset_buffers();
+        self.gamma_restore_pending = true;
+    }
+
+    /// Puts back the gamma table this surface last set, after something may have reset it.
+    fn restore_gamma(&self, drm: &DrmDevice) {
+        if let Some(gamma_props) = &self.gamma_props {
+            if let Err(err) = gamma_props.restore_gamma(drm) {
+                warn!("error restoring gamma: {err:?}");
+            }
+        }
+    }
 }
 
 struct GammaProps {
@@ -987,6 +1039,38 @@ impl Tty {
                         name.format_make_model_serial(),
                     );
 
+                    // Settle held outputs this connector affects: it is one of them coming
+                    // back, or one of them has to go now to make room.
+                    let mut returned = false;
+                    for (&held_crtc, surface) in &mut device.surfaces {
+                        if surface.gone_since.is_none() {
+                            continue;
+                        }
+                        let Some(held) = device.known_crtcs.get(&held_crtc) else {
+                            continue;
+                        };
+
+                        let same_crtc = held_crtc == crtc;
+                        let same_connector = surface.connector == connector.handle();
+                        // The monitor moved to another port.
+                        let same_serial = name.serial.is_some()
+                            && name.make == held.name.make
+                            && name.model == held.name.model
+                            && name.serial == held.name.serial;
+
+                        if same_crtc && same_connector && same_monitor(&held.name, &name) {
+                            surface.resume_after_hold();
+                            restart_redraw(niri, node, held_crtc);
+                            returned = true;
+                        } else if same_crtc || same_connector || same_serial {
+                            surface.gone_since = None;
+                            removed.push(held_crtc);
+                        }
+                    }
+                    if returned {
+                        continue;
+                    }
+
                     // Assign an id to this crtc.
                     let id = OutputId::next();
                     added.push((crtc, CrtcInfo { id, name }));
@@ -994,7 +1078,30 @@ impl Tty {
                 DrmScanEvent::Disconnected {
                     crtc: Some(crtc), ..
                 } => {
-                    removed.push(crtc);
+                    let Some(surface) = device.surfaces.get_mut(&crtc) else {
+                        removed.push(crtc);
+                        continue;
+                    };
+
+                    debug!(
+                        "holding disconnected connector: {:?}",
+                        surface.name.connector
+                    );
+                    surface.gone_since = Some(Instant::now());
+                    surface.edid_hold_since = None;
+                    surface.flip_failing_since = None;
+                    // Its last frame may never get a vblank, and a lock would wait for it.
+                    restart_redraw(niri, node, crtc);
+                    niri.event_loop
+                        .insert_source(Timer::from_duration(DISCONNECT_HOLD), move |_, _, state| {
+                            state.backend.tty().on_disconnect_hold_expired(
+                                &mut state.niri,
+                                node,
+                                crtc,
+                            );
+                            TimeoutAction::Drop
+                        })
+                        .unwrap();
                 }
                 // Emitted when the list of connector modes changes at runtime.
                 //
@@ -1138,11 +1245,19 @@ impl Tty {
             return;
         };
 
-        let crtcs: Vec<_> = device
+        let mut crtcs: Vec<_> = device
             .drm_scanner
             .crtcs()
             .map(|(_info, crtc)| crtc)
             .collect();
+        // The scanner no longer lists the CRTCs of held outputs.
+        crtcs.extend(
+            device
+                .surfaces
+                .iter()
+                .filter(|(_, surface)| surface.gone_since.is_some())
+                .map(|(&crtc, _)| crtc),
+        );
 
         for crtc in crtcs {
             self.connector_disconnected(niri, node, crtc);
@@ -1532,6 +1647,10 @@ impl Tty {
             dmabuf_feedback,
             gamma_props,
             pending_gamma_change: None,
+            edid_hold_since: None,
+            flip_failing_since: None,
+            gamma_restore_pending: false,
+            gone_since: None,
             vblank_frame: None,
             vblank_frame_name,
             time_since_presentation_plot_name,
@@ -1589,6 +1708,11 @@ impl Tty {
 
         debug!("disconnecting connector: {:?}", surface.name.connector);
 
+        // A held output removed for any reason leaves nothing to return to.
+        if surface.gone_since.is_some() {
+            device.known_crtcs.remove(&crtc);
+        }
+
         let output = niri
             .global_space
             .outputs()
@@ -1602,6 +1726,32 @@ impl Tty {
         } else {
             error!("missing output for crtc {crtc:?}");
         };
+    }
+
+    fn on_disconnect_hold_expired(&mut self, niri: &mut Niri, node: DrmNode, crtc: crtc::Handle) {
+        let Some(device) = self.devices.get_mut(&node) else {
+            return;
+        };
+        let Some(surface) = device.surfaces.get(&crtc) else {
+            return;
+        };
+        // The connector returned, or dropped again and a later timer will handle it.
+        if !surface
+            .gone_since
+            .is_some_and(|since| since.elapsed() >= DISCONNECT_HOLD)
+        {
+            return;
+        }
+
+        debug!(
+            "held connector did not come back: {:?}",
+            surface.name.connector
+        );
+        self.connector_disconnected(niri, node, crtc);
+        if let Some(device) = self.devices.get_mut(&node) {
+            device.known_crtcs.remove(&crtc);
+        }
+        self.on_output_config_changed(niri);
     }
 
     fn on_vblank(
@@ -1863,6 +2013,20 @@ impl Tty {
 
         span.emit_text(&surface.name.connector);
 
+        if surface.gone_since.is_some() {
+            // Nothing to show on a held output, but it still has to count as drawn: a skipped
+            // render while the session locks makes niri give up on the lock.
+            if niri.is_locked() {
+                // Blank it, so the unlocked frame cannot stay on a link that is still up.
+                if let Err(err) = surface.compositor.clear() {
+                    warn!("error clearing held drm surface: {err:?}");
+                    return rv;
+                }
+            }
+            queue_estimated_vblank_timer(niri, output.clone(), target_presentation_time);
+            return RenderResult::NoDamage;
+        }
+
         if !device.drm.is_active() {
             // This branch hits any time we try to render while the user had switched to a
             // different VT, so don't print anything here.
@@ -1958,6 +2122,10 @@ impl Tty {
 
                     match drm_compositor.queue_frame(data) {
                         Ok(()) => {
+                            surface.flip_failing_since = None;
+                            if mem::take(&mut surface.gamma_restore_pending) {
+                                surface.restore_gamma(&device.drm);
+                            }
                             let output_state = niri.output_state.get_mut(output).unwrap();
                             let new_state = RedrawState::WaitingForVBlank {
                                 redraw_needed: false,
@@ -1982,6 +2150,32 @@ impl Tty {
                         }
                         Err(err) => {
                             warn!("error queueing frame: {err}");
+
+                            // After a resume the kernel can turn a CRTC off behind our back (a DP
+                            // link that failed to train), and plain page flips on it fail forever.
+                            // Keep redrawing, and re-read the real state now and then so a commit
+                            // does a full modeset.
+                            let now = Instant::now();
+                            match surface.flip_failing_since {
+                                None => {
+                                    surface.flip_failing_since = Some(now);
+                                    queue_flip_retry_timer(niri, output.clone());
+                                }
+                                Some(since) if now - since >= FLIP_FAILURE_RESET_AFTER => {
+                                    surface.flip_failing_since = Some(now);
+                                    warn!(
+                                        "output {:?}: page flips keep failing; \
+                                         recovering with a full modeset",
+                                        surface.name.connector
+                                    );
+                                    if let Err(err) = surface.compositor.reset_state() {
+                                        warn!("error resetting DrmCompositor state: {err:?}");
+                                    }
+                                    surface.compositor.reset_buffers();
+                                    surface.gamma_restore_pending = true;
+                                }
+                                Some(_) => (),
+                            }
                         }
                     }
                 } else {
@@ -2001,6 +2195,25 @@ impl Tty {
         queue_estimated_vblank_timer(niri, output.clone(), target_presentation_time);
 
         rv
+    }
+
+    /// Whether `output`'s page flips are failing and it should keep being redrawn.
+    ///
+    /// A streak stops counting while the session is inactive: the resume re-reads every
+    /// surface's state anyway.
+    fn is_flip_failing(&mut self, output: &Output) -> bool {
+        let tty_state: &TtyOutputState = output.user_data().get().unwrap();
+        let Some(device) = self.devices.get_mut(&tty_state.node) else {
+            return false;
+        };
+        let active = device.drm.is_active();
+        let Some(surface) = device.surfaces.get_mut(&tty_state.crtc) else {
+            return false;
+        };
+        if !active {
+            surface.flip_failing_since = None;
+        }
+        surface.flip_failing_since.is_some()
     }
 
     pub fn change_vt(&mut self, vt: i32) {
@@ -2213,6 +2426,22 @@ impl Tty {
         }
 
         let mut guard = self.ipc_outputs.lock().unwrap();
+
+        // The scanner has no CRTC for a held output; keep reporting it as it last was, so
+        // output management clients do not see it leave.
+        for device in self.devices.values() {
+            for (crtc, surface) in &device.surfaces {
+                if surface.gone_since.is_none() {
+                    continue;
+                }
+                if let Some(info) = device.known_crtcs.get(crtc) {
+                    if let Some(previous) = guard.remove(&info.id) {
+                        ipc_outputs.insert(info.id, previous);
+                    }
+                }
+            }
+        }
+
         *guard = ipc_outputs;
         niri.ipc_outputs_changed = true;
     }
@@ -2390,6 +2619,11 @@ impl Tty {
                     continue;
                 }
 
+                // A held output has no connector state to configure from until it returns.
+                if surface.gone_since.is_some() {
+                    continue;
+                }
+
                 // Check if we need to change the mode.
                 let Some(connector) = device.drm_scanner.connectors().get(&surface.connector)
                 else {
@@ -2423,6 +2657,10 @@ impl Tty {
                 };
 
                 let change_mode = surface.compositor.pending_mode() != mode;
+                if !change_mode {
+                    // The EDID came back with the mode in use; a later loss gets a fresh hold.
+                    surface.edid_hold_since = None;
+                }
 
                 let vrr_enabled = surface.compositor.vrr_enabled();
                 let change_always_vrr = vrr_enabled != config.is_vrr_always_on();
@@ -2465,6 +2703,41 @@ impl Tty {
                         .set_vrr(surface.compositor.vrr_enabled());
                 }
 
+                if change_mode
+                    && config.modeline.is_none()
+                    && is_transient_edid_loss(connector.modes(), surface.compositor.pending_mode())
+                {
+                    // Applying the EDID-less fallback for the second or so a DP link takes to
+                    // come back would announce a tiny output to clients, and some, like X11 apps,
+                    // pin their window to it. Wait for the EDID, but not forever: a monitor may
+                    // really have lost it.
+                    match surface.edid_hold_since {
+                        None => {
+                            warn!(
+                                "output {:?}: holding the current mode while its EDID is missing",
+                                surface.name.connector
+                            );
+                            surface.edid_hold_since = Some(Instant::now());
+                            niri.event_loop
+                                .insert_source(Timer::from_duration(EDID_HOLD), |_, _, state| {
+                                    state
+                                        .backend
+                                        .tty()
+                                        .on_output_config_changed(&mut state.niri);
+                                    TimeoutAction::Drop
+                                })
+                                .unwrap();
+                            continue;
+                        }
+                        Some(since) if since.elapsed() < EDID_HOLD => continue,
+                        Some(_) => warn!(
+                            "output {:?}: the EDID did not come back; using the advertised modes",
+                            surface.name.connector
+                        ),
+                    }
+                }
+                surface.edid_hold_since = None;
+
                 if change_mode {
                     if fallback {
                         let target = config.mode.unwrap();
@@ -2490,6 +2763,9 @@ impl Tty {
                         warn!("error changing mode: {err:?}");
                         continue;
                     }
+                    // The driver may drop the gamma table along with the old mode, at the commit
+                    // that does the modeset.
+                    surface.gamma_restore_pending = true;
 
                     let wl_mode = Mode::from(mode);
                     output.change_current_state(Some(wl_mode), None, None, None);
@@ -2930,6 +3206,53 @@ fn suspend() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Forgets any frame the output of `crtc` was waiting for and queues a new one.
+fn restart_redraw(niri: &mut Niri, node: DrmNode, crtc: crtc::Handle) {
+    let Some(output) = niri
+        .global_space
+        .outputs()
+        .find(|output| {
+            let tty_state: &TtyOutputState = output.user_data().get().unwrap();
+            tty_state.node == node && tty_state.crtc == crtc
+        })
+        .cloned()
+    else {
+        error!("missing output for crtc: {crtc:?}");
+        return;
+    };
+    let Some(output_state) = niri.output_state.get_mut(&output) else {
+        error!("missing output state for crtc: {crtc:?}");
+        return;
+    };
+
+    if let RedrawState::WaitingForEstimatedVBlank(token)
+    | RedrawState::WaitingForEstimatedVBlankAndQueued(token) =
+        mem::replace(&mut output_state.redraw_state, RedrawState::Idle)
+    {
+        niri.event_loop.remove(token);
+    }
+    niri.queue_redraw(&output);
+}
+
+/// Redraws `output` every [`FLIP_RETRY_INTERVAL`] while its page flips fail, since a failed
+/// frame schedules no other redraw.
+fn queue_flip_retry_timer(niri: &mut Niri, output: Output) {
+    niri.event_loop
+        .insert_source(
+            Timer::from_duration(FLIP_RETRY_INTERVAL),
+            move |_, _, state| {
+                if !state.backend.tty().is_flip_failing(&output)
+                    || !state.niri.output_state.contains_key(&output)
+                {
+                    return TimeoutAction::Drop;
+                }
+                state.niri.queue_redraw(&output);
+                TimeoutAction::ToDuration(FLIP_RETRY_INTERVAL)
+            },
+        )
+        .unwrap();
+}
+
 fn queue_estimated_vblank_timer(
     niri: &mut Niri,
     output: Output,
@@ -3134,6 +3457,31 @@ fn modeinfo_name_slice_from_string(mode_name: &str) -> [core::ffi::c_char; 32] {
     }
 
     name
+}
+
+/// How long a mode change waits for a connector's EDID to come back; see
+/// [`is_transient_edid_loss`].
+const EDID_HOLD: Duration = Duration::from_secs(3);
+
+/// Whether `modes` looks like a monitor whose EDID went missing for a moment, as DP links do
+/// while they retrain after a resume: no mode is marked preferred and the mode in use is gone.
+///
+/// A monitor that really has no EDID would have started on one of those same modes, so the mode
+/// in use would still be in the list.
+fn is_transient_edid_loss(modes: &[DrmMode], current: DrmMode) -> bool {
+    !modes
+        .iter()
+        .any(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED))
+        && !modes.contains(&current)
+}
+
+/// Whether `new`, seen on a held output's connector, is the monitor that left it. One that
+/// comes back before its EDID is read has no make, model or serial.
+fn same_monitor(old: &OutputName, new: &OutputName) -> bool {
+    let unidentified = new.make.is_none() && new.model.is_none() && new.serial.is_none();
+    old.connector == new.connector
+        && (unidentified
+            || (old.make == new.make && old.model == new.model && old.serial == new.serial))
 }
 
 fn pick_mode(
@@ -3433,9 +3781,60 @@ unsafe fn init_libinput_plugin_system(libinput: &Libinput) {
 mod tests {
     use insta::assert_debug_snapshot;
     use niri_config::output::Modeline;
+    use niri_config::OutputName;
     use niri_ipc::{HSyncPolarity, VSyncPolarity};
 
-    use crate::backend::tty::{calculate_drm_mode_from_modeline, calculate_mode_cvt};
+    use crate::backend::tty::{
+        calculate_drm_mode_from_modeline, calculate_mode_cvt, is_transient_edid_loss, same_monitor,
+        DrmMode,
+    };
+
+    fn output_name(connector: &str, serial: Option<&str>) -> OutputName {
+        OutputName {
+            connector: connector.to_owned(),
+            make: serial.map(|_| "LG".to_owned()),
+            model: serial.map(|_| "ULTRAGEAR".to_owned()),
+            serial: serial.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn same_monitor_accepts_a_missing_edid_only_on_the_same_connector() {
+        let held = output_name("DP-1", Some("A"));
+
+        assert!(same_monitor(&held, &held.clone()));
+        // Back before its EDID was read.
+        assert!(same_monitor(&held, &output_name("DP-1", None)));
+        // Someone swapped the monitor.
+        assert!(!same_monitor(&held, &output_name("DP-1", Some("B"))));
+        assert!(!same_monitor(&held, &output_name("DP-2", Some("A"))));
+    }
+
+    fn mode(width: u16, height: u16, refresh: u32, type_: u32) -> DrmMode {
+        DrmMode::from(drm_ffi::drm_mode_modeinfo {
+            hdisplay: width,
+            vdisplay: height,
+            vrefresh: refresh,
+            type_,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn transient_edid_loss_needs_no_preferred_mode_and_a_missing_current_mode() {
+        let driver = drm_ffi::DRM_MODE_TYPE_DRIVER;
+        let preferred = drm_ffi::DRM_MODE_TYPE_PREFERRED | driver;
+        let uhd = mode(3840, 2160, 165, preferred);
+        let vga = mode(640, 480, 60, driver);
+
+        // What DP-1 offered for a moment after resume: only the EDID-less fallback.
+        assert!(is_transient_edid_loss(&[vga], uhd));
+        // The EDID is back.
+        assert!(!is_transient_edid_loss(&[uhd, vga], uhd));
+        // Already on the fallback: nothing to hold.
+        assert!(!is_transient_edid_loss(&[vga], vga));
+        assert!(is_transient_edid_loss(&[], uhd));
+    }
 
     #[test]
     fn test_calculate_drmmode_from_modeline() {
