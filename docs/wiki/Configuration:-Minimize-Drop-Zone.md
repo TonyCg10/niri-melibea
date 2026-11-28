@@ -37,9 +37,9 @@ With the values above, the rectangle's centre is 85 pixels from the left edge an
 Release an interactive move with the pointer inside the zone and niri minimizes the window, with the mouse or with touch.
 The window's transient family goes with it, as with the minimize action.
 
-- Restoring the window puts it back where you picked it up. A floating window comes back floating.
+- Restoring the window puts it back where you picked it up. A floating window comes back floating. If that workspace is gone by then, the window returns to the active one.
 - A drag that does not pass the drag threshold is not a drop.
-- The zone is off while the overview is open.
+- The zone is off while the overview is open, and for the whole of a move that started with the overview open.
 - Inside the zone, the drag edge gestures (`dnd-edge-view-scroll` and `dnd-edge-workspace-switch`) do not start. A gesture already counting down is cancelled.
 - If the anchor is outside the output, or animations are off, niri uses the ordinary minimize transition. It minimizes the window in either case.
 

@@ -5150,7 +5150,8 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     /// True while a move in `Moving` state has its pointer inside the configured drop zone of the
-    /// output under it and the overview is closed.
+    /// output under it and the overview is closed. Always false for a move that began with the
+    /// overview open.
     ///
     /// Computed from live state, so opening the overview, reloading the config without the zone
     /// or losing the output turns it off at once, without waiting for a pointer motion.
@@ -5158,7 +5159,9 @@ impl<W: LayoutElement> Layout<W> {
         let Some(zone) = &self.options.minimize_drop_zone else {
             return false;
         };
-        if self.overview_open {
+        // A move that began in the overview is not reported, so it must not drop either, even
+        // once the overview has closed.
+        if self.overview_open || self.interactive_move_began_in_overview() {
             return false;
         }
         let Some((output, pos)) = self.interactive_move_pointer() else {

@@ -4945,6 +4945,19 @@ fn pointer_in_the_drop_zone_sets_the_flag_and_leaving_clears_it() {
 }
 
 #[test]
+fn a_move_that_began_in_the_overview_never_enters_the_drop_zone() {
+    let mut layout = four_columns_with_drop_zone();
+    check_ops_on_layout(&mut layout, [Op::ToggleOverview]);
+    drag_window(&mut layout, 2, 50., 700.);
+    assert!(layout.interactive_move_began_in_overview());
+
+    // Such a move is not reported over IPC, so closing the overview must not arm the zone.
+    check_ops_on_layout(&mut layout, [Op::ToggleOverview]);
+    move_pointer(&mut layout, 2, 50., 700.);
+    assert!(!layout.interactive_move_in_drop_zone());
+}
+
+#[test]
 fn a_move_below_the_drag_threshold_is_not_in_the_drop_zone() {
     let mut layout = four_columns_with_drop_zone();
     check_ops_on_layout(
