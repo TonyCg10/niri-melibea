@@ -32,6 +32,7 @@ pub mod animations;
 pub mod appearance;
 pub mod binds;
 pub mod debug;
+pub mod drop_zone;
 pub mod error;
 pub mod gestures;
 pub mod input;
@@ -48,6 +49,7 @@ pub use crate::animations::{Animation, Animations};
 pub use crate::appearance::*;
 pub use crate::binds::*;
 pub use crate::debug::Debug;
+pub use crate::drop_zone::{DropZoneAnchor, DropZoneCorner, MinimizeDropZone};
 pub use crate::error::{ConfigIncludeError, ConfigParseResult};
 pub use crate::gestures::Gestures;
 pub use crate::input::{Input, ModKey, ScrollMethod, TrackLayout, WarpMouseToFocusMode, Xkb};
@@ -86,6 +88,8 @@ pub struct Config {
     pub suspend: Suspend,
     pub binding_mode_indicator: BindingModeIndicator,
     pub magnifier: Magnifier,
+    /// Screen corner that minimizes a dropped window. `None`: the feature is off.
+    pub minimize_drop_zone: Option<MinimizeDropZone>,
     pub environment: Environment,
     pub xwayland_satellite: XwaylandSatellite,
     pub window_rules: Vec<WindowRule>,
@@ -248,6 +252,10 @@ where
                 "magnifier" => {
                     let part = MagnifierPart::decode_node(node, ctx)?;
                     config.borrow_mut().magnifier.merge_with(&part);
+                }
+                "minimize-drop-zone" => {
+                    let zone = MinimizeDropZone::decode_node(node, ctx)?;
+                    config.borrow_mut().minimize_drop_zone = Some(zone);
                 }
                 "binding-mode-indicator" => {
                     let part = BindingModeIndicatorPart::decode_node(node, ctx)?;
@@ -729,6 +737,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn minimize_drop_zone_block_parses() {
+        let config = Config::parse_mem(
+            "minimize-drop-zone {\n    corner \"bottom-left\"\n    radius 200\n    anchor x=65 y=-105 width=40 height=40\n}",
+        )
+        .unwrap();
+        let zone = config.minimize_drop_zone.unwrap();
+        assert_eq!(zone.corner, DropZoneCorner::BottomLeft);
+        assert_eq!(zone.radius, 200.);
+        assert_eq!(
+            zone.anchor,
+            DropZoneAnchor {
+                x: 65.,
+                y: -105.,
+                width: 40.,
+                height: 40.,
+            }
+        );
+    }
+
+    #[test]
+    fn an_absent_minimize_drop_zone_block_gives_none() {
+        let config = Config::parse_mem("").unwrap();
+        assert_eq!(config.minimize_drop_zone, None);
+    }
+
+    #[test]
+    fn invalid_minimize_drop_zone_values_are_errors() {
+        for text in [
+            "minimize-drop-zone { corner \"top-left\"; radius 200; anchor x=1 y=1 width=40 height=40; }",
+            "minimize-drop-zone { corner \"bottom-left\"; radius 0; anchor x=1 y=1 width=40 height=40; }",
+            "minimize-drop-zone { corner \"bottom-left\"; radius -1; anchor x=1 y=1 width=40 height=40; }",
+            "minimize-drop-zone { corner \"bottom-left\"; radius 200; anchor x=1 y=1 width=0 height=40; }",
+            "minimize-drop-zone { corner \"bottom-left\"; radius 200; anchor x=1 y=1 width=40 height=-5; }",
+        ] {
+            assert!(Config::parse_mem(text).is_err(), "accepted: {text}");
+        }
+    }
+
     #[track_caller]
     fn do_parse(text: &str) -> Config {
         Config::parse_mem(text)
@@ -950,6 +997,12 @@ mod tests {
                     trigger-width 10
                     max-speed 50
                 }
+            }
+
+            minimize-drop-zone {
+                corner "bottom-left"
+                radius 200
+                anchor x=65 y=-105 width=40 height=40
             }
 
             environment {
@@ -1845,6 +1898,18 @@ mod tests {
                     },
                 ),
             },
+            minimize_drop_zone: Some(
+                MinimizeDropZone {
+                    corner: BottomLeft,
+                    radius: 200.0,
+                    anchor: DropZoneAnchor {
+                        x: 65.0,
+                        y: -105.0,
+                        width: 40.0,
+                        height: 40.0,
+                    },
+                },
+            ),
             environment: Environment(
                 [
                     EnvironmentVariable {
