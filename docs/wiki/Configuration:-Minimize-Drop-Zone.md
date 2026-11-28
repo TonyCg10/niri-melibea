@@ -43,6 +43,38 @@ The window's transient family goes with it, as with the minimize action.
 - Inside the zone, the drag edge gestures (`dnd-edge-view-scroll` and `dnd-edge-workspace-switch`) do not start. A gesture already counting down is cancelled.
 - If the anchor is outside the output, or animations are off, niri uses the ordinary minimize transition. It minimizes the window in either case.
 
+### Pull cue
+
+While a window is being moved, a `minimize-drop-zone` is configured, the overview is closed, and the move did not begin in the overview, the moved window shrinks and dims as the pointer nears the zone's corner.
+
+Let `d` be the pointer's distance to the corner in logical pixels, and `r` the zone's `radius`. Then:
+
+- `t = clamp((r + 240 - d) / 300, 0, 1)`
+- scale: `1 - 0.6 t`
+- opacity: `1 - 0.4 t`
+
+With `radius 200`, the cue starts 440 pixels from the corner and is full at 140 pixels, where the scale is 0.4 and the opacity 0.6.
+
+The scale is about the pointer, so the point you grabbed stays under it.
+Leaving the range restores full size and opacity.
+
+Releasing outside the zone grows the window back within the window-movement animation.
+Releasing inside starts the minimize from the size and opacity the window has.
+
+The range follows the radius. It has no setting of its own.
+
+### Travel
+
+An anchored minimize (the drop, or a `minimize-window` action with an anchored transition) and an anchored restore (`restore-window` with an anchored transition) travel for 450 ms on an ease-in-out curve, `cubic-bezier(0.4, 0, 0.2, 1)`.
+The path bows 80 logical pixels off the straight line at its half-way point. Both directions follow the same physical curve.
+
+The window blurs toward the anchor: sharp at the window end, fully blurred at the anchor end. It fades as before.
+
+The travel has no config of its own. `animations { off }` and an off `window-close` or `window-open` switch it off.
+A minimize or restore without an anchor, and the ordinary close and open animations, are unchanged.
+
+niri does not remember the zone's anchor. A restore travels only when the client sends an anchor.
+
 ## IPC events
 
 When `minimize-drop-zone` is set, niri sends three events on the [event stream](./IPC.md).
