@@ -1742,6 +1742,7 @@ impl<W: LayoutElement> Tile<W> {
             );
             match open.render(
                 ctx.renderer,
+                ctx.target,
                 &elements,
                 self.animated_tile_size(),
                 location,
@@ -1749,9 +1750,12 @@ impl<W: LayoutElement> Tile<W> {
                 tile_alpha,
                 render_scale,
             ) {
-                Ok((elem, data)) => {
+                Ok((elem, blurred, data)) => {
                     self.window().set_offscreen_data(Some(data));
                     push(elem.into());
+                    if let Some(blurred) = blurred {
+                        push(blurred.into());
+                    }
                     pushed = true;
                 }
                 Err(err) => {

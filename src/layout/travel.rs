@@ -65,6 +65,49 @@ pub fn travel_frame(
     (travel_point(window, anchor, p), factor)
 }
 
+/// Dual-Kawase passes of the blurred picture a travelling window cross-fades into.
+///
+/// The two blur constants are the only knobs; nothing else depends on their values, and the
+/// transparent margin around the blurred picture follows from them.
+///
+/// The picture is blurred once, at full size and output scale, before the travel shrinks it.
+/// Half-way along, a 1000 px wide window bound for a 40 px anchor is drawn at about half size and
+/// is half sharp, half blurred, so for the half-way frame to read as about 6 logical px of blur
+/// the blurred picture needs about 6 × 2 (shrink) × 2 (mix) = 24 px of blur in texture space, taken
+/// as the standard deviation. A CPU model of niri's dual-Kawase shaders puts 3 passes at offset 3
+/// at σ ≈ 19 px and at offset 4 at σ ≈ 25 px, so offset 3.5 gives σ ≈ 22 px. Three passes cost
+/// six draws over at most the picture's size, once per anchored minimize or restore. At an output
+/// scale of 2 the same texture-space blur reads as half as much in logical px.
+pub const TRAVEL_BLUR_PASSES: u8 = 3;
+
+/// Dual-Kawase offset of the blurred travel picture; see [`TRAVEL_BLUR_PASSES`].
+pub const TRAVEL_BLUR_OFFSET: f64 = 3.5;
+
+/// How much of the blurred picture a travelling window shows at `p_toward_anchor`: none at the
+/// window end, all of it at the anchor end, linearly in between.
+pub fn travel_blur_mix(p_toward_anchor: f64) -> f64 {
+    p_toward_anchor.clamp(0., 1.)
+}
+
+/// Alphas of the sharp and the blurred picture of a window travelling at `alpha` with blur mix
+/// `mix`, the sharp one drawn over the blurred one.
+///
+/// The sharp picture gets `alpha * (1 - mix)`. Drawing the blurred one under it at plain
+/// `alpha * mix` would leave an opaque window at `alpha * (1 - mix * (1 - alpha * (1 - mix)))`,
+/// more see-through mid-way than the fade alone makes it. Dividing by what the sharp picture
+/// leaves uncovered keeps the coverage at exactly `alpha` and the colour at
+/// `alpha * ((1 - mix) * sharp + mix * blurred)` wherever the sharp picture is opaque.
+pub fn travel_cross_fade(alpha: f64, mix: f64) -> (f64, f64) {
+    let sharp = alpha * (1. - mix);
+    let uncovered = 1. - sharp;
+    let blurred = if uncovered > 0. {
+        (alpha * mix / uncovered).clamp(0., 1.)
+    } else {
+        0.
+    };
+    (sharp, blurred)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,5 +177,30 @@ mod tests {
 
         let (_, factor) = travel_frame(pt(WINDOW), pt(ANCHOR), 1., -1., 1.);
         assert_eq!(factor, 0.);
+    }
+
+    #[test]
+    fn the_blur_mix_runs_linearly_from_the_window_to_the_anchor() {
+        assert_eq!(travel_blur_mix(0.), 0.);
+        assert_eq!(travel_blur_mix(0.5), 0.5);
+        assert_eq!(travel_blur_mix(1.), 1.);
+        assert_eq!(travel_blur_mix(-0.2), 0.);
+        assert_eq!(travel_blur_mix(1.3), 1.);
+    }
+
+    #[test]
+    fn the_cross_fade_keeps_an_opaque_picture_at_the_travel_alpha() {
+        for alpha in [1., 0.75, 0.5, 0.1, 0.] {
+            for mix in [0., 0.25, 0.5, 0.75, 1.] {
+                let (sharp, blurred) = travel_cross_fade(alpha, mix);
+                // The sharp picture is drawn over the blurred one.
+                let coverage = sharp + blurred * (1. - sharp);
+                assert!((coverage - alpha).abs() < 1e-9, "{alpha} {mix}: {coverage}");
+                assert!((sharp - alpha * (1. - mix)).abs() < 1e-9);
+                assert!((0. ..=1.).contains(&blurred));
+            }
+        }
+        assert_eq!(travel_cross_fade(1., 0.), (1., 0.));
+        assert_eq!(travel_cross_fade(0.6, 1.), (0., 0.6));
     }
 }

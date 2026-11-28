@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -7,16 +8,22 @@ use smithay::backend::renderer::element::utils::{
     Relocate, RelocateRenderElement, RescaleRenderElement,
 };
 use smithay::backend::renderer::element::{Element as _, Kind, RenderElement};
-use smithay::backend::renderer::gles::{GlesRenderer, Uniform};
-use smithay::backend::renderer::Texture;
+use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture, Uniform};
+use smithay::backend::renderer::{ContextId, Renderer as _, Texture};
 use smithay::utils::{Logical, Point, Rectangle, Scale, Size};
 
-use super::travel::travel_point;
+use super::travel::{
+    travel_blur_mix, travel_cross_fade, travel_point, TRAVEL_BLUR_OFFSET, TRAVEL_BLUR_PASSES,
+};
 use crate::animation::Animation;
 use crate::niri_render_elements;
+use crate::render_helpers::blur::{blur_with_margin, BlurOptions};
 use crate::render_helpers::offscreen::{OffscreenBuffer, OffscreenData, OffscreenRenderElement};
+use crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement;
 use crate::render_helpers::shader_element::ShaderRenderElement;
 use crate::render_helpers::shaders::{mat3_uniform, ProgramType, Shaders};
+use crate::render_helpers::texture::{TextureBuffer, TextureRenderElement};
+use crate::render_helpers::RenderTarget;
 
 #[derive(Debug)]
 pub struct OpenAnimation {
@@ -29,11 +36,33 @@ pub struct OpenAnimation {
     travel_from: Option<Rectangle<f64, Logical>>,
     random_seed: f32,
     buffer: OffscreenBuffer,
+
+    /// The first travelling frame blurred, per render target, so a picture rendered for one
+    /// target never stands in for another, where the window may be blocked out.
+    blurred: RefCell<[TravelBlur; 3]>,
+}
+
+/// The blurred first frame of a travelling window for one render target.
+#[derive(Debug, Default)]
+enum TravelBlur {
+    #[default]
+    NotTried,
+    /// No blur program, blurring failed, or the renderer changed; the window is drawn sharp.
+    Unavailable,
+    Kept {
+        buffer: TextureBuffer<GlesTexture>,
+        renderer_context_id: ContextId<GlesTexture>,
+        /// Where the blurred picture's top-left corner lies relative to the frame's.
+        loc: Point<f64, Logical>,
+        /// Size of the frame that was blurred.
+        frame_size: Size<f64, Logical>,
+    },
 }
 
 niri_render_elements! {
     OpeningWindowRenderElement => {
         Offscreen = RelocateRenderElement<RescaleRenderElement<OffscreenRenderElement>>,
+        Blurred = RelocateRenderElement<RescaleRenderElement<PrimaryGpuTextureRenderElement>>,
         Shader = ShaderRenderElement,
     }
 }
@@ -50,6 +79,7 @@ impl OpenAnimation {
             travel_from,
             random_seed: fastrand::f32(),
             buffer: OffscreenBuffer::default(),
+            blurred: RefCell::default(),
         }
     }
 
@@ -62,12 +92,15 @@ impl OpenAnimation {
         self.travel_from.is_some()
     }
 
+    /// Renders the opening window: its element, and for an anchored restore the blurred picture
+    /// to draw under it.
     // We can't depend on view_rect here, because the result of window opening can be snapshot and
     // then rendered elsewhere.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub fn render(
         &self,
         renderer: &mut GlesRenderer,
+        target: RenderTarget,
         elements: &[impl RenderElement<GlesRenderer>],
         geo_size: Size<f64, Logical>,
         location: Point<f64, Logical>,
@@ -76,7 +109,11 @@ impl OpenAnimation {
         // The scale rule's factor, which only the travelling path applies itself. See
         // `travel_transform()`.
         render_scale: f64,
-    ) -> anyhow::Result<(OpeningWindowRenderElement, OffscreenData)> {
+    ) -> anyhow::Result<(
+        OpeningWindowRenderElement,
+        Option<OpeningWindowRenderElement>,
+        OffscreenData,
+    )> {
         let progress = self.anim.value();
         let clamped_progress = self.anim.clamped_value().clamp(0., 1.);
 
@@ -88,26 +125,41 @@ impl OpenAnimation {
         // An anchored restore grows out of the shell's bubble rectangle. Like the anchored close,
         // it skips the open shader, whose effect assumes a window appearing in place.
         if let Some(origin) = self.travel_from {
-            let elem = elem.with_alpha(clamped_progress as f32 * alpha);
+            let travel_alpha = clamped_progress * f64::from(alpha);
+            // The window sharpens as it leaves the anchor.
+            let mix = travel_blur_mix(1. - clamped_progress);
+            let blurred = self.blurred(renderer, target, &elem, scale);
+            let (sharp_alpha, blurred_alpha) = match blurred {
+                Some(_) => travel_cross_fade(travel_alpha, mix),
+                None => (travel_alpha, 0.),
+            };
 
             let center = geo_size.to_point().downscale(2.);
             let (current_center, factor) =
                 travel_transform(origin, geo_size, location, clamped_progress, render_scale);
+            let rescale_origin = center.to_physical_precise_round(scale);
+            let location = (current_center - center).to_physical_precise_round(scale);
 
-            let elem = RescaleRenderElement::from_element(
-                elem,
-                center.to_physical_precise_round(scale),
-                factor,
-            );
+            let blurred = blurred.map(|(buffer, rect)| {
+                let elem = TextureRenderElement::from_texture_buffer(
+                    buffer,
+                    rect.loc,
+                    blurred_alpha as f32,
+                    None,
+                    Some(rect.size),
+                    Kind::Unspecified,
+                );
+                let elem = PrimaryGpuTextureRenderElement(elem);
+                let elem = RescaleRenderElement::from_element(elem, rescale_origin, factor);
+                let elem = RelocateRenderElement::from_element(elem, location, Relocate::Relative);
+                OpeningWindowRenderElement::from(elem)
+            });
 
-            let location = current_center - center;
-            let elem = RelocateRenderElement::from_element(
-                elem,
-                location.to_physical_precise_round(scale),
-                Relocate::Relative,
-            );
+            let elem = elem.with_alpha(sharp_alpha as f32);
+            let elem = RescaleRenderElement::from_element(elem, rescale_origin, factor);
+            let elem = RelocateRenderElement::from_element(elem, location, Relocate::Relative);
 
-            return Ok((elem.into(), data));
+            return Ok((elem.into(), blurred, data));
         }
 
         if Shaders::get(renderer).program(ProgramType::Open).is_some() {
@@ -166,7 +218,7 @@ impl OpenAnimation {
             // We're drawing the shader, not the offscreen itself.
             data.id = elem.id().clone();
 
-            return Ok((elem.into(), data));
+            return Ok((elem.into(), None, data));
         }
 
         let elem = elem.with_alpha(clamped_progress as f32 * alpha);
@@ -184,8 +236,93 @@ impl OpenAnimation {
             Relocate::Relative,
         );
 
-        Ok((elem.into(), data))
+        Ok((elem.into(), None, data))
     }
+
+    /// The blurred picture for `target` and where to draw it, relative to the same origin as
+    /// `frame`, blurring `frame` if this is the first travelling frame for `target`.
+    ///
+    /// The first frame is blurred once and kept: blurring every frame would cost a blur per frame
+    /// for a picture that mostly changes in place. If the window resizes mid-travel, the kept
+    /// picture is stretched over the new frame, which keeps the cross-fade continuous; it is only
+    /// ever shown fading out.
+    fn blurred(
+        &self,
+        renderer: &mut GlesRenderer,
+        target: RenderTarget,
+        frame: &OffscreenRenderElement,
+        scale: Scale<f64>,
+    ) -> Option<(TextureBuffer<GlesTexture>, Rectangle<f64, Logical>)> {
+        let mut blurred = self.blurred.borrow_mut();
+        let slot = &mut blurred[target as usize];
+
+        if matches!(slot, TravelBlur::NotTried) {
+            *slot = blur_frame(renderer, frame, scale);
+        }
+
+        let TravelBlur::Kept {
+            buffer,
+            renderer_context_id,
+            loc,
+            frame_size,
+        } = slot
+        else {
+            return None;
+        };
+        if *renderer_context_id != renderer.context_id() {
+            *slot = TravelBlur::Unavailable;
+            return None;
+        }
+
+        let frame_rect = Rectangle::new(frame.offset(), frame.logical_size());
+        let rect = blurred_rect(frame_rect, *frame_size, *loc, buffer.logical_size());
+        Some((buffer.clone(), rect))
+    }
+}
+
+/// Blurs `frame` for a travel to cross-fade out of. `Unavailable`, after a warning, when blurring
+/// fails, and silently when there is no blur program, whose absence niri already reported.
+fn blur_frame(
+    renderer: &mut GlesRenderer,
+    frame: &OffscreenRenderElement,
+    scale: Scale<f64>,
+) -> TravelBlur {
+    let elem = frame.clone().with_offset(Point::new(0., 0.)).with_alpha(1.);
+    let options = BlurOptions {
+        passes: TRAVEL_BLUR_PASSES,
+        offset: TRAVEL_BLUR_OFFSET,
+    };
+
+    match blur_with_margin(renderer, &elem, scale, options) {
+        Ok(Some((buffer, loc))) => TravelBlur::Kept {
+            buffer,
+            renderer_context_id: renderer.context_id(),
+            loc,
+            frame_size: frame.logical_size(),
+        },
+        Ok(None) => TravelBlur::Unavailable,
+        Err(err) => {
+            warn!("error blurring a travelling window, drawing it sharp: {err:?}");
+            TravelBlur::Unavailable
+        }
+    }
+}
+
+/// Where to draw a blurred picture of `size`, whose top-left lies at `loc` relative to the
+/// `frame_size` frame it was blurred from, over the current `frame`: stretched by however much
+/// the frame has grown or shrunk since.
+fn blurred_rect(
+    frame: Rectangle<f64, Logical>,
+    frame_size: Size<f64, Logical>,
+    loc: Point<f64, Logical>,
+    size: Size<f64, Logical>,
+) -> Rectangle<f64, Logical> {
+    let sx = frame.size.w / frame_size.w;
+    let sy = frame.size.h / frame_size.h;
+    Rectangle::new(
+        frame.loc + Point::new(loc.x * sx, loc.y * sy),
+        Size::new(size.w * sx, size.h * sy),
+    )
 }
 
 /// Where an anchored restore draws the tile at `progress`: the centre it is drawn about and the
@@ -238,6 +375,24 @@ mod tests {
         assert_abs_diff_eq!(center.y, expected.0.y, epsilon = 1e-9);
         assert!((size.w - expected.1.w).abs() < 1e-9, "{msg}");
         assert!((size.h - expected.1.h).abs() < 1e-9, "{msg}");
+    }
+
+    #[test]
+    fn the_blurred_picture_frames_the_window_with_its_margin() {
+        let frame = Rectangle::new(Point::new(-10., -20.), Size::from((800., 400.)));
+        let margin = Point::new(-95., -95.);
+        let padded = Size::from((990., 590.));
+
+        let rect = blurred_rect(frame, frame.size, margin, padded);
+        assert_eq!(rect, Rectangle::new(Point::new(-105., -115.), padded));
+
+        // A frame that grew to twice the width stretches the picture, margin included.
+        let wider = Rectangle::new(frame.loc, Size::from((1600., 400.)));
+        let rect = blurred_rect(wider, frame.size, margin, padded);
+        assert_eq!(
+            rect,
+            Rectangle::new(Point::new(-200., -115.), Size::from((1980., 590.)))
+        );
     }
 
     #[test]
