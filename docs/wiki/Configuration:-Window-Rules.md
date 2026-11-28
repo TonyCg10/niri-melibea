@@ -959,6 +959,10 @@ Override the background effect options for this window.
 - `blur`: set to `true` to enable blur behind this window, or `false` to force-disable it.
 - `noise`: amount of pixel noise added to the background (helps with color banding from blur).
 - `saturation`: color saturation of the background (`0` is desaturated, `1` is normal, `2` is 200% saturation).
+- `falloff-inner`: distance in logical pixels from the bottom-left corner up to which the blur is at full strength.
+- `falloff-outer`: distance in logical pixels from the bottom-left corner beyond which there is no blur. Between `falloff-inner` and `falloff-outer` the blur fades smoothly.
+
+`falloff-inner` and `falloff-outer` must be set together. If only one is set, niri logs a warning and ignores both. Distances are measured from the bottom-left corner of the window's clip geometry. If neither is set, the blur has no falloff.
 
 See the [window effects page](./Window-Effects.md) for an overview of background effects.
 
