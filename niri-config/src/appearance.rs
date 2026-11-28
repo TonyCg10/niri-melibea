@@ -1069,6 +1069,13 @@ pub struct BackgroundEffectRule {
     pub passes: Option<u8>,
     #[knuffel(child, unwrap(argument))]
     pub offset: Option<FloatOrInt<0, 100>>,
+    // Melibea fork: shell glass options.
+    #[knuffel(child, unwrap(argument))]
+    pub window_shadows: Option<bool>,
+    #[knuffel(child, unwrap(argument))]
+    pub specular_top: Option<FloatOrInt<0, 1>>,
+    #[knuffel(child, unwrap(argument))]
+    pub specular_bottom: Option<FloatOrInt<0, 1>>,
 }
 
 /// Resolved background effect rule.
@@ -1098,11 +1105,27 @@ pub struct BackgroundEffect {
     /// - `Some(x)`: override for surfaces matching this rule
     pub passes: Option<u8>,
     pub offset: Option<f64>,
+
+    /// Melibea fork: whether window shadows are drawn under this surface's blur region
+    /// (`None` and `Some(true)`: yes).
+    pub window_shadows: Option<bool>,
+    /// Melibea fork: opacity of the white edge light on top- and bottom-facing edges.
+    pub specular_top: Option<f64>,
+    pub specular_bottom: Option<f64>,
+}
+
+impl BackgroundEffect {
+    /// Edge light opacities `(top, bottom)`, when either is above 0.
+    pub fn specular(&self) -> Option<(f32, f32)> {
+        let top = self.specular_top.unwrap_or(0.) as f32;
+        let bottom = self.specular_bottom.unwrap_or(0.) as f32;
+        (top > 0. || bottom > 0.).then_some((top, bottom))
+    }
 }
 
 impl MergeWith<BackgroundEffectRule> for BackgroundEffect {
     fn merge_with(&mut self, part: &BackgroundEffectRule) {
-        merge_clone_opt!((self, part), xray, blur, passes);
+        merge_clone_opt!((self, part), xray, blur, passes, window_shadows);
 
         if let Some(x) = part.noise {
             self.noise = Some(x.0);
@@ -1114,6 +1137,14 @@ impl MergeWith<BackgroundEffectRule> for BackgroundEffect {
 
         if let Some(x) = part.offset {
             self.offset = Some(x.0);
+        }
+
+        if let Some(x) = part.specular_top {
+            self.specular_top = Some(x.0);
+        }
+
+        if let Some(x) = part.specular_bottom {
+            self.specular_bottom = Some(x.0);
         }
     }
 }
@@ -1363,5 +1394,89 @@ mod tests {
         )
         "
         );
+    }
+
+    #[test]
+    fn background_effect_shell_glass_options_parse() {
+        let config = Config::parse_mem(
+            r#"
+            layer-rule {
+                match namespace="^shell$"
+
+                background-effect {
+                    window-shadows false
+                    specular-top 0.55
+                    specular-bottom 0.22
+                }
+            }
+            "#,
+        )
+        .unwrap();
+
+        let mut effect = BackgroundEffect::default();
+        for rule in &config.layer_rules {
+            effect.merge_with(&rule.background_effect);
+        }
+        assert_eq!(effect.window_shadows, Some(false));
+        assert_eq!(effect.specular_top, Some(0.55));
+        assert_eq!(effect.specular_bottom, Some(0.22));
+
+        Config::parse_mem(
+            r#"
+            layer-rule {
+                background-effect {
+                    specular-top 1.5
+                }
+            }
+            "#,
+        )
+        .unwrap_err();
+    }
+
+    #[test]
+    fn background_effect_specular_is_none_without_light() {
+        assert_eq!(BackgroundEffect::default().specular(), None);
+
+        let effect = BackgroundEffect {
+            specular_top: Some(0.),
+            specular_bottom: Some(0.),
+            ..Default::default()
+        };
+        assert_eq!(effect.specular(), None);
+
+        let effect = BackgroundEffect {
+            specular_top: Some(0.55),
+            ..Default::default()
+        };
+        assert_eq!(effect.specular(), Some((0.55, 0.)));
+    }
+
+    #[test]
+    fn background_effect_shell_glass_options_merge() {
+        let config = Config::parse_mem(
+            r#"
+            layer-rule {
+                background-effect {
+                    window-shadows false
+                    specular-top 0.5
+                    specular-bottom 0.2
+                }
+            }
+            layer-rule {
+                background-effect {
+                    specular-bottom 0.3
+                }
+            }
+            "#,
+        )
+        .unwrap();
+
+        let mut effect = BackgroundEffect::default();
+        for rule in &config.layer_rules {
+            effect.merge_with(&rule.background_effect);
+        }
+        assert_eq!(effect.window_shadows, Some(false));
+        assert_eq!(effect.specular_top, Some(0.5));
+        assert_eq!(effect.specular_bottom, Some(0.3));
     }
 }

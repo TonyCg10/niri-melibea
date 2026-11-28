@@ -155,6 +155,7 @@ use crate::render_helpers::blur::BlurOptions;
 use crate::render_helpers::debug::push_opaque_regions;
 use crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement;
 use crate::render_helpers::renderer::NiriRenderer;
+use crate::render_helpers::shadow_cutout::{self, ShadowCutout};
 use crate::render_helpers::solid_color::{SolidColorBuffer, SolidColorRenderElement};
 use crate::render_helpers::surface::push_elements_from_surface_tree;
 use crate::render_helpers::texture::TextureBuffer;
@@ -4313,9 +4314,62 @@ impl Niri {
         let state = self.output_state.get(output).unwrap();
         ctx.xray = Some(&state.xray);
 
+        // Window shadows are not drawn under layers that ask for it.
+        let _cutout = shadow_cutout::set_current(self.shadow_cutout_for_output(output));
         self.render_inner(ctx, output, include_pointer, push);
 
         self.clear_xray_elements(output);
+    }
+
+    fn shadow_cutout_for_output(&self, output: &Output) -> Option<ShadowCutout> {
+        let scale = output.current_scale().fractional_scale();
+        let layer_map = layer_map_for_output(output);
+        let mut out = Vec::new();
+        let mut add = |surface: &WlSurface, offset: Point<f64, Logical>| {
+            if let Some(rects) = with_states(surface, shadow_cutout::blur_region_in_surface) {
+                shadow_cutout::push_rects(&mut out, &rects, offset, scale);
+            }
+        };
+
+        // A layer's own glass counts only when it is drawn above the windows: a hole under
+        // anything else would show. Pop-ups of every layer are drawn above them.
+        let above_top = self
+            .layout
+            .monitor_for_output(output)
+            .is_some_and(|mon| mon.render_above_top_layer());
+
+        for surface in layer_map.layers() {
+            let above_windows = match surface.layer() {
+                Layer::Overlay => true,
+                Layer::Top => !above_top,
+                Layer::Bottom | Layer::Background => false,
+            };
+            let Some(mapped) = self.mapped_layer_surfaces.get(surface) else {
+                continue;
+            };
+            let Some(geo) = layer_map.layer_geometry(surface) else {
+                continue;
+            };
+            let rules = mapped.rules();
+            let loc = geo.loc.to_f64() + mapped.bob_offset();
+            let cuts = |effect: &niri_config::BackgroundEffect| {
+                effect.window_shadows == Some(false) && effect.blur != Some(false)
+            };
+            if above_windows && cuts(&rules.background_effect) {
+                add(surface.wl_surface(), loc);
+            }
+            if cuts(&rules.popups.background_effect) {
+                for (popup, offset) in PopupManager::popups_for_surface(surface.wl_surface()) {
+                    // IME pop-ups do not follow the pop-up rules.
+                    if !matches!(popup, smithay::desktop::PopupKind::Xdg(_)) {
+                        continue;
+                    }
+                    let off = loc + (offset - popup.geometry().loc).to_f64();
+                    add(popup.wl_surface(), off);
+                }
+            }
+        }
+        (!out.is_empty()).then(|| Arc::new(out))
     }
 
     fn render_inner<R: NiriRenderer>(

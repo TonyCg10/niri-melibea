@@ -41,6 +41,10 @@ pub struct Options {
     /// backdrop is blurred once for the whole output.
     pub passes: Option<u8>,
     pub offset: Option<f64>,
+    /// Melibea fork: `window-shadows false`. Stored negated so `Default` keeps shadows.
+    pub hide_window_shadows: bool,
+    /// Melibea fork: edge light opacities `(top, bottom)`.
+    pub specular: Option<(f32, f32)>,
 }
 
 impl Options {
@@ -133,6 +137,8 @@ impl BackgroundEffect {
             saturation: effect.saturation,
             passes: effect.passes,
             offset: effect.offset,
+            hide_window_shadows: effect.window_shadows == Some(false),
+            specular: effect.specular(),
         };
 
         // If we have some background effect but xray wasn't explicitly set, default it to true

@@ -15,6 +15,7 @@ use crate::render_helpers::background_effect::BackgroundEffectElement;
 use crate::render_helpers::renderer::NiriRenderer;
 use crate::render_helpers::shadow::ShadowRenderElement;
 use crate::render_helpers::solid_color::{SolidColorBuffer, SolidColorRenderElement};
+use crate::render_helpers::specular::{self, SpecularRenderElement};
 use crate::render_helpers::surface::push_elements_from_surface_tree;
 use crate::render_helpers::xray::XrayPos;
 use crate::render_helpers::{background_effect, RenderCtx};
@@ -61,6 +62,7 @@ niri_render_elements! {
         SolidColor = SolidColorRenderElement,
         Shadow = ShadowRenderElement,
         BackgroundEffect = BackgroundEffectElement,
+        Specular = SpecularRenderElement,
     }
 }
 
@@ -202,6 +204,21 @@ impl MappedLayer {
         let surface = self.surface.wl_surface();
 
         let should_block_out = ctx.target.should_block_out(self.rules.block_out_from);
+
+        // The edge light sits above the surface, so the surface's tint does not dim it.
+        if let (false, Some(light)) = (should_block_out, self.rules.background_effect.specular()) {
+            let loc = location.to_physical_precise_round(scale).to_logical(scale);
+            specular::render_for_surface(
+                ctx.as_gles().renderer,
+                surface,
+                loc,
+                self.scale,
+                light,
+                alpha,
+                &mut |elem| push(elem.into()),
+            );
+        }
+
         if should_block_out {
             // Round to physical pixels.
             let location = location.to_physical_precise_round(scale).to_logical(scale);
@@ -286,6 +303,21 @@ impl MappedLayer {
             let surface = popup.wl_surface();
             let popup_geo = popup.geometry();
             let surface_loc = location + (offset - popup_geo.loc).to_f64();
+
+            if let Some(light) = popup_rules.background_effect.specular() {
+                let loc = surface_loc
+                    .to_physical_precise_round(scale)
+                    .to_logical(scale);
+                specular::render_for_surface(
+                    ctx.as_gles().renderer,
+                    surface,
+                    loc,
+                    self.scale,
+                    light,
+                    alpha,
+                    &mut |elem| push(elem.into()),
+                );
+            }
 
             push_elements_from_surface_tree(
                 ctx.renderer,
