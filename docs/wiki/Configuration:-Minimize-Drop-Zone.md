@@ -34,16 +34,14 @@ With the values above, the rectangle's centre is 85 pixels from the left edge an
 
 ## Behavior
 
-Releasing an interactive move with the pointer inside the zone minimizes the window.
-This works with the mouse and with touch.
-It does the same thing as the minimize action, including the transient windows of the window.
+Release an interactive move with the pointer inside the zone and niri minimizes the window, with the mouse or with touch.
+The window's transient family goes with it, as with the minimize action.
 
-- A window that was floating stays floating.
-- Restoring the window puts it back where it was picked up.
+- Restoring the window puts it back where you picked it up. A floating window comes back floating.
 - A drag that does not pass the drag threshold is not a drop.
 - The zone is off while the overview is open.
 - Inside the zone, the drag edge gestures (`dnd-edge-view-scroll` and `dnd-edge-workspace-switch`) do not start. A gesture already counting down is cancelled.
-- If the anchor is outside the output, or animations are off, the ordinary minimize transition is used. The window is minimized in either case.
+- If the anchor is outside the output, or animations are off, niri uses the ordinary minimize transition. It minimizes the window in either case.
 
 ## IPC events
 
@@ -65,4 +63,4 @@ Without the block, niri sends none of them.
 
 A move that starts with the overview open sends no events.
 Pointer positions are not sent.
-Events are computed once per compositor refresh, so a move that starts and ends within one refresh sends no events.
+niri computes the events once per refresh, so a move that starts and ends within one refresh sends none.

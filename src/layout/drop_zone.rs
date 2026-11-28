@@ -1,5 +1,5 @@
-//! Geometry of the minimize drop zone: which output-local points fall in the zone, and where the
-//! dock anchor sits.
+//! Geometry of the minimize drop zone: which output-local points fall in the zone, and where a
+//! minimizing window travels to.
 
 use niri_config::{DropZoneCorner, MinimizeDropZone};
 use smithay::utils::{Logical, Point, Rectangle, Size};
@@ -18,9 +18,7 @@ pub fn contains(
     pos: Point<f64, Logical>,
 ) -> bool {
     let vertex = corner_vertex(zone.corner, output_size);
-    let dx = pos.x - vertex.x;
-    let dy = pos.y - vertex.y;
-    (dx * dx + dy * dy).sqrt() <= zone.radius
+    (pos.x - vertex.x).hypot(pos.y - vertex.y) <= zone.radius
 }
 
 /// The travel target in output-local logical coordinates.

@@ -292,9 +292,8 @@ impl State {
                 let id = self
                     .niri
                     .layout
-                    .windows()
-                    .find(|(_, mapped)| mapped.window == *window)
-                    .map(|(_, mapped)| mapped.id().get());
+                    .interactive_moving_window()
+                    .map(|mapped| mapped.id().get());
                 let resolved = self.niri.layout.interactive_move_drop_transition();
                 self.start_minimize_animations(family, resolved);
 

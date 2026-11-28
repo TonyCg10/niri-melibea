@@ -10,7 +10,7 @@ pub struct MinimizeDropZone {
     pub corner: DropZoneCorner,
     /// Radius of the zone around the corner, in logical pixels. Always positive.
     pub radius: f64,
-    /// Where the minimized window's dock icon sits, relative to the corner.
+    /// The rectangle a minimizing window travels to, relative to the corner.
     pub anchor: DropZoneAnchor,
 }
 
@@ -19,7 +19,7 @@ pub enum DropZoneCorner {
     BottomLeft,
 }
 
-/// Icon rectangle in logical pixels. `x` and `y` may be negative; `width` and `height` are
+/// Travel target rectangle in logical pixels. `x` and `y` may be negative; `width` and `height` are
 /// always positive.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DropZoneAnchor {
