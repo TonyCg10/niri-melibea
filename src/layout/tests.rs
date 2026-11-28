@@ -5057,6 +5057,291 @@ fn without_a_configured_zone_the_corner_is_not_a_drop_zone() {
     assert!(!layout.interactive_move_in_drop_zone());
 }
 
+/// 290 px from the bottom-left corner of the test output: outside the zone of radius 200, at a
+/// pull of exactly 0.5.
+const HALF_PULL_POINTER: (f64, f64) = (174., 488.);
+
+fn moved_tile(layout: &Layout<TestWindow>) -> &Tile<TestWindow> {
+    &layout
+        .interactive_move
+        .as_ref()
+        .and_then(|move_| move_.moving())
+        .expect("a move in Moving state")
+        .tile
+}
+
+fn workspace_tile(layout: &Layout<TestWindow>, window: usize) -> &Tile<TestWindow> {
+    layout
+        .workspaces()
+        .flat_map(|(_, _, ws)| ws.tiles())
+        .find(|tile| *tile.window().id() == window)
+        .expect("the window must be on a workspace")
+}
+
+#[test]
+fn a_pulled_tile_is_still_hit_under_the_pointer() {
+    let mut layout = four_columns_with_drop_zone();
+    // 100 px from the corner (0, 720): full pull.
+    let pointer = Point::from((60., 640.));
+    drag_window(&mut layout, 2, pointer.x, pointer.y);
+    // Let the tile settle under the pointer from where it was picked up.
+    check_ops_on_layout(&mut layout, [Op::CompleteAnimations]);
+    assert_eq!(layout.interactive_move_pull(), 1.);
+
+    let output = layout.outputs().next().unwrap().clone();
+    let move_ = layout.interactive_move.as_ref().unwrap().moving().unwrap();
+    let full_loc = move_.tile_render_location(1.);
+    let far_corner = full_loc + move_.tile.tile_size().to_point() - Point::from((1., 1.));
+
+    let under_pointer =
+        layout.interactive_moved_window_under(&output, pointer + Point::from((1., 1.)));
+    assert_eq!(under_pointer.map(|(win, _)| *win.id()), Some(2));
+
+    // Inside the full-size tile, but outside its drawing at 0.4 of the size.
+    assert!(layout
+        .interactive_moved_window_under(&output, far_corner)
+        .is_none());
+}
+
+#[test]
+fn the_pull_alpha_follows_the_pointer_and_clears_when_the_move_ends() {
+    let mut layout = four_columns_with_drop_zone();
+    let (px, py) = HALF_PULL_POINTER;
+    drag_window(&mut layout, 2, px, py);
+    assert_eq!(layout.interactive_move_pull(), 0.5);
+    layout.update_render_elements(None);
+    assert_eq!(moved_tile(&layout).pull_alpha(), drop_zone::pull_alpha(0.5));
+
+    move_pointer(&mut layout, 2, 600., 100.);
+    layout.update_render_elements(None);
+    assert_eq!(moved_tile(&layout).pull_alpha(), 1.);
+
+    move_pointer(&mut layout, 2, px, py);
+    layout.update_render_elements(None);
+    assert!(moved_tile(&layout).pull_alpha() < 1.);
+    check_ops_on_layout(&mut layout, [Op::InteractiveMoveEnd { window: 2 }]);
+    assert_eq!(workspace_tile(&layout, 2).pull_alpha(), 1.);
+
+    // A drop leaves no pull alpha on the tile that later comes back.
+    drag_window(&mut layout, 2, 50., 700.);
+    layout.update_render_elements(None);
+    assert!(moved_tile(&layout).pull_alpha() < 1.);
+    assert!(layout.interactive_move_end_minimizing(&2));
+    assert!(layout.restore_window(&2));
+    layout.verify_invariants();
+    check_ops_on_layout(&mut layout, [Op::CompleteAnimations]);
+    let tile = workspace_tile(&layout, 2);
+    assert_eq!(tile.pull_alpha(), 1.);
+    assert_eq!(tile.render_alpha(), 1.);
+    assert_eq!(tile.render_scale(), 1.);
+}
+
+#[test]
+fn releasing_a_tiled_move_does_not_dip_its_alpha() {
+    let mut layout = three_columns();
+    drag_window(&mut layout, 2, 600., 300.);
+    assert_eq!(moved_tile(&layout).render_alpha(), 1.);
+
+    check_ops_on_layout(&mut layout, [Op::InteractiveMoveEnd { window: 2 }]);
+    for _ in 0..30 {
+        assert_eq!(workspace_tile(&layout, 2).render_alpha(), 1.);
+        advance_ms(&mut layout, 16, 1);
+    }
+}
+
+#[test]
+fn a_release_outside_the_zone_grows_the_tile_back_without_a_jump() {
+    let mut layout = four_columns_with_drop_zone();
+    let (px, py) = HALF_PULL_POINTER;
+    drag_window(&mut layout, 2, px, py);
+    layout.update_render_elements(None);
+    assert!(!layout.interactive_move_in_drop_zone());
+    let pulled_scale = drop_zone::pull_scale(0.5);
+    assert_eq!(layout.interactive_move_zoom(), pulled_scale);
+    let pulled_alpha = moved_tile(&layout).render_alpha();
+    assert_eq!(pulled_alpha, drop_zone::pull_alpha(0.5));
+    let pulled_loc = layout
+        .interactive_move
+        .as_ref()
+        .unwrap()
+        .moving()
+        .unwrap()
+        .tile_render_location(pulled_scale);
+
+    check_ops_on_layout(&mut layout, [Op::InteractiveMoveEnd { window: 2 }]);
+    let tile = workspace_tile(&layout, 2);
+    assert_eq!(tile.render_scale(), pulled_scale);
+    assert_eq!(tile.render_alpha(), pulled_alpha);
+
+    // The tile shrinks about its centre now; its drawing starts where the pulled one was.
+    let mon = layout.monitors().next().unwrap();
+    let (loc, centre) = mon
+        .workspaces_with_render_geo()
+        .find_map(|(ws, ws_geo)| {
+            ws.tiles_with_render_positions()
+                .find(|(tile, _, _)| *tile.window().id() == 2)
+                .map(|(tile, offset, _)| {
+                    let centre = tile.animated_tile_size().downscale(2.).to_point();
+                    (ws_geo.loc + offset, centre)
+                })
+        })
+        .unwrap();
+    let drawn_loc = loc + centre.upscale(1. - pulled_scale);
+    assert!(
+        (drawn_loc.x - pulled_loc.x).abs() < 1e-6,
+        "{drawn_loc:?} {pulled_loc:?}"
+    );
+    assert!(
+        (drawn_loc.y - pulled_loc.y).abs() < 1e-6,
+        "{drawn_loc:?} {pulled_loc:?}"
+    );
+
+    advance_ms(&mut layout, 16, 2);
+    let tile = workspace_tile(&layout, 2);
+    assert!(tile.render_scale() > pulled_scale && tile.render_scale() < 1.);
+    assert!(tile.render_alpha() > pulled_alpha && tile.render_alpha() < 1.);
+
+    check_ops_on_layout(&mut layout, [Op::CompleteAnimations]);
+    let tile = workspace_tile(&layout, 2);
+    assert_eq!(tile.render_scale(), 1.);
+    assert_eq!(tile.render_alpha(), 1.);
+}
+
+#[test]
+fn a_floating_release_in_the_pull_lands_with_the_grab_under_the_pointer() {
+    let mut layout = check_ops_with_options(
+        drop_zone_options(),
+        [
+            Op::AddOutput(1),
+            Op::AddWindow {
+                params: TestWindowParams {
+                    is_floating: true,
+                    ..TestWindowParams::new(1)
+                },
+            },
+        ],
+    );
+    let (px, py) = HALF_PULL_POINTER;
+    drag_window(&mut layout, 1, px, py);
+    check_ops_on_layout(&mut layout, [Op::CompleteAnimations]);
+    let full_size_loc = layout
+        .interactive_move
+        .as_ref()
+        .unwrap()
+        .moving()
+        .unwrap()
+        .tile_render_location(1.);
+
+    check_ops_on_layout(
+        &mut layout,
+        [Op::InteractiveMoveEnd { window: 1 }, Op::CompleteAnimations],
+    );
+    let mon = layout.monitors().next().unwrap();
+    let (ws, ws_geo) = mon.workspaces_with_render_geo().next().unwrap();
+    let (_, tile_offset, _) = ws.tiles_with_render_positions().next().unwrap();
+    assert_eq!(ws_geo.loc + tile_offset, full_size_loc);
+}
+
+#[test]
+fn the_pull_multiplies_with_other_zoom_and_keeps_the_grab_under_the_pointer() {
+    let mut layout = check_ops_with_options(
+        drop_zone_options(),
+        [
+            Op::AddScaledOutput {
+                id: 1,
+                scale: 1.5,
+                layout_config: None,
+            },
+            Op::AddWindow {
+                params: TestWindowParams {
+                    rules: Some(ResolvedWindowRules {
+                        scale: Some(0.8),
+                        ..ResolvedWindowRules::default()
+                    }),
+                    ..TestWindowParams::new(1)
+                },
+            },
+        ],
+    );
+    // The output is 853x480 logical at scale 1.5; this is 290 px from its bottom-left corner.
+    let (px, py) = (174., 248.);
+    drag_window(&mut layout, 1, px, py);
+    assert_eq!(layout.interactive_move_pull(), 0.5);
+
+    // Open the overview part way and close it: while it zooms back out, the pull applies again.
+    check_ops_on_layout(
+        &mut layout,
+        [
+            Op::ToggleOverview,
+            Op::AdvanceAnimations { msec_delta: 100 },
+            Op::ToggleOverview,
+        ],
+    );
+    let overview_zoom = layout.overview_zoom();
+    assert!(overview_zoom < 1.);
+    assert_eq!(layout.interactive_move_pull(), 0.5);
+    let zoom = layout.interactive_move_zoom();
+    assert_eq!(zoom, overview_zoom * drop_zone::pull_scale(0.5));
+
+    let move_ = layout.interactive_move.as_ref().unwrap().moving().unwrap();
+    let window_size = move_.tile.window_size();
+    let grab = Point::from((
+        window_size.w * move_.pointer_ratio_within_window.0,
+        window_size.h * move_.pointer_ratio_within_window.1,
+    )) + move_.tile.window_loc()
+        - move_.tile.render_offset();
+    let grab_drawn_at = move_.tile_render_location(zoom) + grab.upscale(zoom);
+    // Within the rounding of the tile position to physical pixels.
+    assert!((grab_drawn_at.x - px).abs() <= 0.5 / 1.5 + 1e-9);
+    assert!((grab_drawn_at.y - py).abs() <= 0.5 / 1.5 + 1e-9);
+
+    // The scale rule stays the tile's own; the pull is applied on top of it, not instead.
+    assert_eq!(move_.tile.render_scale(), 0.8);
+}
+
+#[test]
+fn opening_the_overview_in_the_pull_restores_the_tile_at_once() {
+    let mut layout = four_columns_with_drop_zone();
+    drag_window(&mut layout, 2, 50., 700.);
+    layout.update_render_elements(None);
+    assert!(layout.interactive_move_zoom() < 1.);
+    assert!(moved_tile(&layout).pull_alpha() < 1.);
+
+    check_ops_on_layout(&mut layout, [Op::ToggleOverview]);
+    assert_eq!(layout.interactive_move_zoom(), layout.overview_zoom());
+    layout.update_render_elements(None);
+    assert_eq!(moved_tile(&layout).pull_alpha(), 1.);
+}
+
+#[test]
+fn a_config_reload_without_the_zone_restores_a_pulled_tile_next_frame() {
+    let mut layout = four_columns_with_drop_zone();
+    drag_window(&mut layout, 2, 50., 700.);
+    layout.update_render_elements(None);
+    assert!(layout.interactive_move_zoom() < 1.);
+    assert!(moved_tile(&layout).pull_alpha() < 1.);
+
+    check_ops_on_layout(
+        &mut layout,
+        [Op::UpdateConfig {
+            layout_config: Box::default(),
+        }],
+    );
+    layout.update_render_elements(None);
+    assert_eq!(layout.interactive_move_zoom(), 1.);
+    assert_eq!(moved_tile(&layout).pull_alpha(), 1.);
+}
+
+#[test]
+fn without_a_zone_the_moved_tile_is_drawn_as_before() {
+    let mut layout = three_columns();
+    drag_window(&mut layout, 2, 50., 700.);
+    layout.update_render_elements(None);
+    assert_eq!(layout.interactive_move_zoom(), 1.);
+    assert_eq!(moved_tile(&layout).pull_alpha(), 1.);
+    assert_eq!(moved_tile(&layout).render_alpha(), 1.);
+}
+
 #[test]
 fn a_config_reload_without_the_zone_clears_the_flag_and_the_move_ends_normally() {
     let mut layout = four_columns_with_drop_zone();

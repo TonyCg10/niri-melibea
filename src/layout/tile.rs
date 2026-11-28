@@ -100,6 +100,17 @@ pub struct Tile<W: LayoutElement> {
     /// The animation of the tile's opacity.
     pub(super) alpha_animation: Option<AlphaAnimation>,
 
+    /// The opacity the minimize drop zone's pull gives the tile while it is moved, 1 for none.
+    ///
+    /// Apart from `alpha_animation`, whose use during a move the layout pins down.
+    pull_alpha: f64,
+
+    /// The offscreen the tile is drawn into at `pull_alpha` when no alpha animation draws it.
+    pull_offscreen: OffscreenBuffer,
+
+    /// The tile growing back to full size from the pull after a move released outside the zone.
+    pull_release: Option<Animation>,
+
     /// Carries the focus-dependent window rules from their old values to their new ones.
     ///
     /// Rules resolve instantly: the frame a window stops being focused, `opacity` and `shadow`
@@ -304,6 +315,9 @@ impl<W: LayoutElement> Tile<W> {
             move_x_animation: None,
             move_y_animation: None,
             alpha_animation: None,
+            pull_alpha: 1.,
+            pull_offscreen: OffscreenBuffer::default(),
+            pull_release: None,
             focus_transition: None,
             last_focus_values,
             interactive_move_offset: Point::from((0., 0.)),
@@ -577,6 +591,14 @@ impl<W: LayoutElement> Tile<W> {
                 self.focus_transition = None;
             }
         }
+
+        if self
+            .pull_release
+            .as_ref()
+            .is_some_and(|anim| anim.is_done())
+        {
+            self.pull_release = None;
+        }
     }
 
     pub fn are_animations_ongoing(&self) -> bool {
@@ -598,6 +620,7 @@ impl<W: LayoutElement> Tile<W> {
                 .focus_transition
                 .as_ref()
                 .is_some_and(|transition| !transition.anim.is_done())
+            || self.pull_release.is_some()
     }
 
     pub fn update_render_elements(&mut self, is_active: bool, view_rect: Rectangle<f64, Logical>) {
@@ -853,6 +876,52 @@ impl<W: LayoutElement> Tile<W> {
         }
     }
 
+    /// Sets the opacity the drop zone's pull gives the moved tile; 1 means none.
+    pub fn set_pull_alpha(&mut self, alpha: f64) {
+        self.pull_alpha = alpha.clamp(0., 1.);
+    }
+
+    pub fn pull_alpha(&self) -> f64 {
+        self.pull_alpha
+    }
+
+    /// Grows the tile back from the drop zone's pull to full size and opacity, with the
+    /// window-movement animation.
+    ///
+    /// `scale` and `alpha` are what the pull gave the tile as it was released. The tile shrinks
+    /// about its centre from here on, so whoever places it must account for that.
+    pub fn animate_pull_release(&mut self, scale: f64, alpha: f64) {
+        let config = self.options.animations.window_movement.0;
+
+        if scale < 1. {
+            self.pull_release = Some(Animation::new(self.clock.clone(), scale, 1., 0., config));
+        }
+
+        self.pull_alpha = alpha.clamp(0., 1.);
+        let from = self.render_alpha();
+        self.pull_alpha = 1.;
+        if from < 1. {
+            let offscreen = self
+                .alpha_animation
+                .take()
+                .map_or_else(OffscreenBuffer::default, |alpha| alpha.offscreen);
+            self.alpha_animation = Some(AlphaAnimation {
+                anim: Animation::new(self.clock.clone(), from, 1., 0., config),
+                hold_after_done: false,
+                offscreen,
+            });
+        }
+    }
+
+    /// The opacity the tile is drawn at, from its alpha animation and the drop zone's pull.
+    pub(super) fn render_alpha(&self) -> f64 {
+        let anim = self
+            .alpha_animation
+            .as_ref()
+            .map_or(1., |alpha| alpha.anim.clamped_value());
+        anim * self.pull_alpha
+    }
+
     pub fn hold_alpha_animation_after_done(&mut self) {
         if let Some(alpha) = &mut self.alpha_animation {
             alpha.hold_after_done = true;
@@ -910,7 +979,14 @@ impl<W: LayoutElement> Tile<W> {
 
         // Interpolate towards scale = 1. at fullscreen.
         let p = self.fullscreen_progress();
-        scale * (1. - p) + 1. * p
+        let scale = scale * (1. - p) + 1. * p;
+
+        // Spring overshoot past full size would grow the tile out of its slot.
+        let pull = self
+            .pull_release
+            .as_ref()
+            .map_or(1., |anim| anim.clamped_value().min(1.));
+        scale * pull
     }
 
     /// Returns `None` if the border is hidden and `Some(width)` if it should be shown.
@@ -1605,10 +1681,7 @@ impl<W: LayoutElement> Tile<W> {
 
         let scale = Scale::from(self.scale);
 
-        let tile_alpha = self
-            .alpha_animation
-            .as_ref()
-            .map_or(1., |alpha| alpha.anim.clamped_value()) as f32;
+        let tile_alpha = self.render_alpha() as f32;
 
         // The scale rule shrinks the tile about its centre by rescaling each element on the way
         // out, rather than drawing the tile offscreen and shrinking the result. An unfocused tile
@@ -1684,7 +1757,11 @@ impl<W: LayoutElement> Tile<W> {
                     warn!("error rendering window opening animation: {err:?}");
                 }
             }
-        } else if let Some(alpha) = &self.alpha_animation {
+        } else if self.alpha_animation.is_some() || self.pull_alpha < 1. {
+            let offscreen = self
+                .alpha_animation
+                .as_ref()
+                .map_or(&self.pull_offscreen, |alpha| &alpha.offscreen);
             let mut ctx = ctx.as_gles();
             let mut elements = Vec::new();
             self.render_inner(
@@ -1694,7 +1771,7 @@ impl<W: LayoutElement> Tile<W> {
                 focus_ring,
                 &mut |elem| elements.push(elem),
             );
-            match alpha.offscreen.render(ctx.renderer, scale, &elements) {
+            match offscreen.render(ctx.renderer, scale, &elements) {
                 Ok((elem, _sync, data)) => {
                     let offset = elem.offset();
                     let elem = elem.with_alpha(tile_alpha).with_offset(location + offset);
@@ -1704,7 +1781,7 @@ impl<W: LayoutElement> Tile<W> {
                     pushed = true;
                 }
                 Err(err) => {
-                    warn!("error rendering tile to offscreen for alpha animation: {err:?}");
+                    warn!("error rendering tile to offscreen for alpha: {err:?}");
                 }
             }
         }

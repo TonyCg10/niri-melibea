@@ -99,9 +99,6 @@ pub const RESIZE_ANIMATION_THRESHOLD: f64 = 10.;
 /// Pointer needs to move this far to pull a window from the layout.
 const INTERACTIVE_MOVE_START_THRESHOLD: f64 = 256. * 256.;
 
-/// Opacity of interactively moved tiles targeting the scrolling layout.
-const INTERACTIVE_MOVE_ALPHA: f64 = 0.75;
-
 /// Amount of touchpad movement to toggle the overview.
 const OVERVIEW_GESTURE_MOVEMENT: f64 = 300.;
 
@@ -1341,11 +1338,12 @@ impl<W: LayoutElement> Layout<W> {
                 }
                 InteractiveMoveState::Moving(move_) => {
                     if move_.tile.window().id() == window {
-                        let Some(InteractiveMoveState::Moving(move_)) =
+                        let Some(InteractiveMoveState::Moving(mut move_)) =
                             self.interactive_move.take()
                         else {
                             unreachable!()
                         };
+                        move_.tile.set_pull_alpha(1.);
 
                         for mon in self.monitors_mut() {
                             mon.dnd_scroll_gesture_end();
@@ -2902,8 +2900,8 @@ impl<W: LayoutElement> Layout<W> {
     ) -> Option<(&W, HitType)> {
         if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
             if move_.output == *output {
+                let zoom = self.interactive_move_zoom();
                 if self.overview_progress.is_some() {
-                    let zoom = self.overview_zoom();
                     let tile_pos = move_.tile_render_location(zoom);
                     let pos_within_tile = (pos_within_output - tile_pos).downscale(zoom);
                     // During the overview animation, we cannot do input hits because we cannot
@@ -2911,6 +2909,14 @@ impl<W: LayoutElement> Layout<W> {
                     let (win, hit) =
                         HitType::hit_tile(&move_.tile, Point::from((0., 0.)), pos_within_tile)?;
                     Some((win, hit.to_activate()))
+                } else if zoom != 1. {
+                    // Shrunk by the drop zone's pull. Like the scale rule in Tile::hit(), move
+                    // the buffer's origin so that the point minus it falls where the hit is.
+                    let tile_pos = move_.tile_render_location(zoom);
+                    let pos_within_tile = (pos_within_output - tile_pos).downscale(zoom);
+                    let (win, hit) =
+                        HitType::hit_tile(&move_.tile, Point::from((0., 0.)), pos_within_tile)?;
+                    Some((win, hit.offset_win_pos(pos_within_output - pos_within_tile)))
                 } else {
                     let tile_pos = move_.tile_render_location(1.);
                     HitType::hit_tile(&move_.tile, tile_pos, pos_within_output)
@@ -2968,6 +2974,14 @@ impl<W: LayoutElement> Layout<W> {
         compute_overview_zoom(&self.options, progress)
     }
 
+    /// The zoom the moved tile is drawn at: the overview's, times the drop zone's pull scale.
+    ///
+    /// `tile_render_location()` keeps the grabbed point under the pointer for any zoom, so this
+    /// is all it takes to shrink the tile about the pointer.
+    fn interactive_move_zoom(&self) -> f64 {
+        self.overview_zoom() * drop_zone::pull_scale(self.interactive_move_pull())
+    }
+
     #[cfg(test)]
     fn verify_invariants(&self) {
         use std::collections::HashSet;
@@ -3023,32 +3037,20 @@ impl<W: LayoutElement> Layout<W> {
                     assert_abs_diff_eq!(tile_pos.x, rounded_pos.x, epsilon = 1e-5);
                     assert_abs_diff_eq!(tile_pos.y, rounded_pos.y, epsilon = 1e-5);
 
+                    // Moved tiles never ghost, floating or not: an alpha animation on one is a
+                    // fade carried from before the move, such as growing back from a release in
+                    // the drop zone's pull, and it is on its way to opaque.
                     if let Some(alpha) = &move_.tile.alpha_animation {
-                        if move_.is_floating {
-                            assert_eq!(
-                                alpha.anim.to(),
-                                1.,
-                                "interactively moved floating tile can animate alpha only to 1"
-                            );
+                        assert_eq!(
+                            alpha.anim.to(),
+                            1.,
+                            "interactively moved tile can animate alpha only to 1"
+                        );
 
-                            assert!(
-                                !alpha.hold_after_done,
-                                "interactively moved floating tile \
-                                 cannot have held alpha animation"
-                            );
-                        } else {
-                            assert_ne!(
-                                alpha.anim.to(),
-                                1.,
-                                "interactively moved scrolling tile must animate alpha to not 1"
-                            );
-
-                            assert!(
-                                alpha.hold_after_done,
-                                "interactively moved scrolling tile \
-                                 must have held alpha animation"
-                            );
-                        }
+                        assert!(
+                            !alpha.hold_after_done,
+                            "interactively moved tile cannot have held alpha animation"
+                        );
                     }
                 }
             }
@@ -3056,6 +3058,19 @@ impl<W: LayoutElement> Layout<W> {
 
         let mut seen_workspace_id = HashSet::new();
         let mut seen_workspace_name = Vec::<String>::new();
+
+        let resting_tiles = self.workspaces().flat_map(|(_, _, ws)| ws.tiles()).chain(
+            self.minimized
+                .iter()
+                .map(|minimized| &minimized.removed.tile),
+        );
+        for tile in resting_tiles {
+            assert_eq!(
+                tile.pull_alpha(),
+                1.,
+                "only the moved tile can have the drop zone's pull alpha"
+            );
+        }
 
         for (idx, minimized) in self.minimized.iter().enumerate() {
             let tile = &minimized.removed.tile;
@@ -3419,8 +3434,14 @@ impl<W: LayoutElement> Layout<W> {
 
         self.update_render_elements_time = self.clock.now();
 
-        let zoom = self.overview_zoom();
+        let zoom = self.interactive_move_zoom();
+        let pull_alpha = drop_zone::pull_alpha(self.interactive_move_pull());
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
+            // Set every frame from live state, so that anything that turns the pull off, such
+            // as the overview opening or the zone leaving the config, restores the opacity next
+            // frame.
+            move_.tile.set_pull_alpha(pull_alpha);
+
             if output.is_none_or(|output| move_.output == *output) {
                 let pos_within_output = move_.tile_render_location(zoom);
 
@@ -3799,20 +3820,21 @@ impl<W: LayoutElement> Layout<W> {
 
                     win.request_size_once(size, true);
 
-                    // Animate the tile back to opaque.
-                    move_.tile.animate_alpha(
-                        INTERACTIVE_MOVE_ALPHA,
-                        1.,
-                        self.options.animations.window_movement.0,
-                    );
+                    // A moved tile is opaque, so there is nothing to fade in, but one still
+                    // fading from before the move carries on to opaque from where it is.
+                    if move_.tile.alpha_animation.is_some() {
+                        move_
+                            .tile
+                            .animate_alpha(1., 1., self.options.animations.window_movement.0);
+                    }
 
                     // Unlock the view on the workspaces.
                     for ws in self.workspaces_mut() {
                         ws.dnd_scroll_gesture_end();
                     }
                 }
-                // Toggling back to tiled stays opaque, matching the pick-up path: tiled
-                // windows never ghost to `INTERACTIVE_MOVE_ALPHA`.
+                // Toggling back to tiled stays opaque, matching the pick-up path: moved windows
+                // never ghost.
 
                 return;
             }
@@ -4674,9 +4696,9 @@ impl<W: LayoutElement> Layout<W> {
                     }
                 }
                 // A tiled/column window being picked up stays fully opaque rather than
-                // ghosting to `INTERACTIVE_MOVE_ALPHA`. Floating windows above are unaffected.
+                // ghosting. Floating windows above are unaffected.
 
-                let mut data = InteractiveMoveData {
+                let data = InteractiveMoveData {
                     tile,
                     output,
                     pointer_pos_within_output,
@@ -4695,13 +4717,21 @@ impl<W: LayoutElement> Layout<W> {
                     },
                 };
 
+                self.interactive_move = Some(InteractiveMoveState::Moving(data));
+
                 if let Some((tile_pos, zoom)) = tile_pos {
+                    // The tile may come out already in the pull's reach; start from where the
+                    // workspace drew it at the zoom it is now drawn at.
+                    let zoom = zoom * drop_zone::pull_scale(self.interactive_move_pull());
+                    let data = self
+                        .interactive_move
+                        .as_mut()
+                        .and_then(|move_| move_.moving_mut())
+                        .unwrap();
                     let new_tile_pos = data.tile_render_location(zoom);
                     data.tile
                         .animate_move_from((tile_pos - new_tile_pos).downscale(zoom));
                 }
-
-                self.interactive_move = Some(InteractiveMoveState::Moving(data));
             }
             InteractiveMoveState::Moving(mut move_) => {
                 if window != move_.tile.window().id() {
@@ -4812,9 +4842,16 @@ impl<W: LayoutElement> Layout<W> {
             return;
         }
 
+        // Read before the move is taken: the pull is computed from it.
+        let pull = self.interactive_move_pull();
+        let pull_scale = drop_zone::pull_scale(pull);
+        let pull_alpha = drop_zone::pull_alpha(pull);
+
         let Some(InteractiveMoveState::Moving(mut move_)) = self.interactive_move.take() else {
             unreachable!()
         };
+        // Grown back below, once the tile is in place; until then it is drawn with no pull.
+        move_.tile.set_pull_alpha(1.);
 
         for mon in self.monitors_mut() {
             mon.dnd_scroll_gesture_end();
@@ -4826,12 +4863,13 @@ impl<W: LayoutElement> Layout<W> {
                 ws.dnd_scroll_gesture_end();
             }
 
-            // Also animate the tile back to opaque.
-            move_.tile.animate_alpha(
-                INTERACTIVE_MOVE_ALPHA,
-                1.,
-                self.options.animations.window_movement.0,
-            );
+            // The tile was opaque while moving, so it has nothing to fade back from; a fade it
+            // carried from before the move goes on to opaque from where it is.
+            if move_.tile.alpha_animation.is_some() {
+                move_
+                    .tile
+                    .animate_alpha(1., 1., self.options.animations.window_movement.0);
+            }
         }
 
         // Dragging in the overview shouldn't switch the workspace and so on.
@@ -4897,7 +4935,8 @@ impl<W: LayoutElement> Layout<W> {
                     };
 
                 let win_id = move_.tile.window().id().clone();
-                let tile_render_loc = move_.tile_render_location(zoom);
+                // Where the tile is drawn now, shrunk by the pull.
+                let tile_render_loc = move_.tile_render_location(zoom * pull_scale);
 
                 let ws_idx = match insert_ws {
                     InsertWorkspace::Existing(ws_id) => mon
@@ -4946,6 +4985,8 @@ impl<W: LayoutElement> Layout<W> {
                         );
                     }
                     InsertPosition::Floating => {
+                        // At full size, so the grabbed point is under the pointer once the tile
+                        // has grown back from the pull.
                         let tile_render_loc = move_.tile_render_location(zoom);
 
                         let mut tile = move_.tile;
@@ -5003,8 +5044,17 @@ impl<W: LayoutElement> Layout<W> {
                     })
                     .unwrap();
                 let new_tile_render_loc = ws_geo.loc + tile_offset.upscale(zoom);
+                let mut from = (tile_render_loc - new_tile_render_loc).downscale(zoom);
 
-                tile.animate_move_from((tile_render_loc - new_tile_render_loc).downscale(zoom));
+                if pull > 0. {
+                    tile.animate_pull_release(pull_scale, pull_alpha);
+                    // The tile now shrinks about its centre, not its origin: start it where its
+                    // shrunk drawing is.
+                    let centre = tile.animated_tile_size().downscale(2.).to_point();
+                    from -= centre.upscale(1. - pull_scale);
+                }
+
+                tile.animate_move_from(from);
             }
             MonitorSet::NoOutputs { workspaces, .. } => {
                 if workspaces.is_empty() {
@@ -5084,8 +5134,10 @@ impl<W: LayoutElement> Layout<W> {
             }
         }
 
-        // A tile held with a ghosting alpha would come back translucent.
+        // A tile held with a ghosting alpha would come back translucent, and so would one with
+        // the pull's.
         move_.tile.ensure_alpha_animates_to_1();
+        move_.tile.set_pull_alpha(1.);
         move_.tile.window().output_leave(&move_.output);
 
         let mut moved = Some((
@@ -5752,7 +5804,7 @@ impl<W: LayoutElement> Layout<W> {
         }
 
         let scale = Scale::from(move_.output.current_scale().fractional_scale());
-        let zoom = self.overview_zoom();
+        let zoom = self.interactive_move_zoom();
         let pos_in_backdrop = move_.tile_render_location(zoom);
         let xray_pos = XrayPos::new(pos_in_backdrop, zoom);
 
