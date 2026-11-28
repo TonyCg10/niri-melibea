@@ -460,6 +460,25 @@ struct InteractiveMoveData<W: LayoutElement> {
     /// config overrides for the workspace where the move originated from. As soon as the window
     /// moves over some different workspace though, this override will reset.
     pub(self) workspace_config: Option<(WorkspaceId, niri_config::LayoutPart)>,
+    /// Where the window was picked up from.
+    ///
+    /// A move that ends by minimizing the window restores it here rather than where it was
+    /// dropped.
+    pub(self) origin: MoveOrigin<W::Id>,
+}
+
+/// The place an interactively moved tile left when it was picked up.
+#[derive(Debug)]
+struct MoveOrigin<Id> {
+    /// Output that owned the workspace then.
+    output_name: Option<String>,
+    /// Workspace the tile was in.
+    workspace_id: WorkspaceId,
+    /// Relational position in that workspace; `None` when it could not be captured.
+    restore_anchor: Option<RestoreAnchor<Id>>,
+    /// Whether the tile was floating. The move's own `is_floating` is where the tile would land
+    /// and can flip before the release, so it does not say this.
+    is_floating: bool,
 }
 
 #[derive(Debug)]
@@ -532,6 +551,14 @@ struct MinimizedTile<W: LayoutElement> {
     restore_anchor: RestoreAnchor<W::Id>,
 }
 
+/// Where a tile leaving the visible layout returns to on restore.
+#[derive(Debug)]
+struct RestorePlacement<Id> {
+    output_name: Option<String>,
+    workspace_id: WorkspaceId,
+    restore_anchor: RestoreAnchor<Id>,
+}
+
 /// Relational position of a tile before it leaves the visible layout.
 ///
 /// Neighbor lists are ordered nearest-first. They make restoration stable when
@@ -551,6 +578,101 @@ enum RestoreAnchor<Id> {
         above: Vec<Id>,
         below: Vec<Id>,
     },
+}
+
+impl<Id: PartialEq + Clone> RestoreAnchor<Id> {
+    /// Adds `neighbor` to the neighbors of `own`, whose anchor this is.
+    ///
+    /// For an anchor captured while `neighbor` was out of the workspace. `neighbor_anchor` is the
+    /// one `neighbor` left with, when `own` was already there: if it lists `own`, this anchor
+    /// gains `neighbor` on the opposite side at the same distance. Without it, a family whose
+    /// members left at different times could come back in another order.
+    fn remember_neighbor(&mut self, own: &Id, neighbor: &Id, neighbor_anchor: &Self) {
+        let insert = |list: &mut Vec<Id>, distance: usize| {
+            list.insert(distance.min(list.len()), neighbor.clone());
+        };
+        let distance = |list: &[Id]| list.iter().position(|id| id == own);
+
+        match (self, neighbor_anchor) {
+            (
+                Self::Tiled {
+                    same_column_above,
+                    same_column_below,
+                    columns_left,
+                    columns_right,
+                    ..
+                },
+                Self::Tiled {
+                    same_column_above: neighbor_above,
+                    same_column_below: neighbor_below,
+                    columns_left: neighbor_left,
+                    columns_right: neighbor_right,
+                    ..
+                },
+            ) => {
+                // The column `neighbor` was in may still be there, held by its other tiles.
+                let insert_column = |columns: &mut Vec<Vec<Id>>, distance: usize| {
+                    let column_of_neighbor = columns.iter_mut().find(|column| {
+                        column
+                            .iter()
+                            .any(|id| neighbor_above.contains(id) || neighbor_below.contains(id))
+                    });
+                    match column_of_neighbor {
+                        Some(column) => column.push(neighbor.clone()),
+                        None => columns.insert(distance.min(columns.len()), vec![neighbor.clone()]),
+                    }
+                };
+                let column_distance =
+                    |columns: &[Vec<Id>]| columns.iter().position(|column| column.contains(own));
+
+                if let Some(d) = distance(neighbor_above) {
+                    insert(same_column_below, d);
+                } else if let Some(d) = distance(neighbor_below) {
+                    insert(same_column_above, d);
+                } else if let Some(d) = column_distance(neighbor_left) {
+                    insert_column(columns_right, d);
+                } else if let Some(d) = column_distance(neighbor_right) {
+                    insert_column(columns_left, d);
+                }
+            }
+            (
+                Self::Floating { above, below, .. },
+                Self::Floating {
+                    above: neighbor_above,
+                    below: neighbor_below,
+                    ..
+                },
+            ) => {
+                if let Some(d) = distance(neighbor_above) {
+                    insert(below, d);
+                } else if let Some(d) = distance(neighbor_below) {
+                    insert(above, d);
+                }
+            }
+            // Different layers share no order.
+            _ => (),
+        }
+    }
+
+    /// An anchor that remembers no neighbor: the tile comes back as the last column, or on top
+    /// of the floating stack.
+    fn without_neighbors(is_floating: bool) -> Self {
+        if is_floating {
+            Self::Floating {
+                stack_idx: 0,
+                above: Vec::new(),
+                below: Vec::new(),
+            }
+        } else {
+            Self::Tiled {
+                column_idx: usize::MAX,
+                same_column_above: Vec::new(),
+                same_column_below: Vec::new(),
+                columns_left: Vec::new(),
+                columns_right: Vec::new(),
+            }
+        }
+    }
 }
 
 /// Whether to activate a newly added window.
@@ -1323,6 +1445,13 @@ impl<W: LayoutElement> Layout<W> {
             return None;
         }
 
+        self.visible_family(window)
+    }
+
+    /// The transient family of a visible window, root first, and its root.
+    ///
+    /// This is the one family rule of minimization. A window being moved counts as visible.
+    fn visible_family(&self, window: &W::Id) -> Option<(Vec<W::Id>, W::Id)> {
         let relations = self.visible_parent_relations();
         let mut group_leader = relations
             .iter()
@@ -1492,42 +1621,61 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     fn hold_visible_family(&mut self, family: Vec<W::Id>, group_leader: W::Id) -> bool {
-        let placements = family
-            .iter()
-            .map(|window| {
-                self.workspaces()
-                    .find_map(|(monitor, _, workspace)| {
-                        workspace
-                            .capture_restore_anchor(window)
-                            .map(|restore_anchor| {
-                                (
-                                    monitor.map(|monitor| monitor.output_name().clone()),
-                                    workspace.id(),
-                                    restore_anchor,
-                                )
-                            })
-                    })
-                    .map(|placement| (window.clone(), placement))
-            })
-            .collect::<Option<Vec<_>>>();
-        let Some(placements) = placements else {
+        let Some(placements) = self.workspace_placements(&family) else {
             return false;
         };
 
-        for (window, (output_name, workspace_id, restore_anchor)) in placements {
-            let mut removed = self
-                .remove_window(&window, Transaction::new())
-                .expect("visible transient family member disappeared during minimization");
-            removed.tile.stop_move_animations();
-            self.minimized.push(MinimizedTile {
-                removed,
-                group_leader: group_leader.clone(),
-                output_name,
-                workspace_id,
-                restore_anchor,
-            });
+        for (window, placement) in family.into_iter().zip(placements) {
+            self.hold_workspace_tile(&window, group_leader.clone(), placement);
         }
         true
+    }
+
+    /// Where each of `windows` sits in its workspace, or `None` if one is in no workspace.
+    fn workspace_placements(&self, windows: &[W::Id]) -> Option<Vec<RestorePlacement<W::Id>>> {
+        windows
+            .iter()
+            .map(|window| {
+                self.workspaces().find_map(|(monitor, _, workspace)| {
+                    workspace
+                        .capture_restore_anchor(window)
+                        .map(|restore_anchor| RestorePlacement {
+                            output_name: monitor.map(|monitor| monitor.output_name().clone()),
+                            workspace_id: workspace.id(),
+                            restore_anchor,
+                        })
+                })
+            })
+            .collect()
+    }
+
+    /// Takes `window` out of its workspace and holds it minimized.
+    fn hold_workspace_tile(
+        &mut self,
+        window: &W::Id,
+        group_leader: W::Id,
+        placement: RestorePlacement<W::Id>,
+    ) {
+        let removed = self
+            .remove_window(window, Transaction::new())
+            .expect("visible transient family member disappeared during minimization");
+        self.hold_removed_tile(removed, group_leader, placement);
+    }
+
+    fn hold_removed_tile(
+        &mut self,
+        mut removed: RemovedTile<W>,
+        group_leader: W::Id,
+        placement: RestorePlacement<W::Id>,
+    ) {
+        removed.tile.stop_move_animations();
+        self.minimized.push(MinimizedTile {
+            removed,
+            group_leader,
+            output_name: placement.output_name,
+            workspace_id: placement.workspace_id,
+            restore_anchor: placement.restore_anchor,
+        });
     }
 
     /// Restores one minimized transient family. The root is restored first and
@@ -2853,6 +3001,15 @@ impl<W: LayoutElement> Layout<W> {
                         "interactive moved tile options must be \
                          base options adjusted for output scale"
                     );
+
+                    if let Some(anchor) = &move_.origin.restore_anchor {
+                        assert_eq!(
+                            matches!(anchor, RestoreAnchor::Floating { .. }),
+                            move_.origin.is_floating,
+                            "interactive move origin anchor must be in the layer \
+                             the tile was picked up from"
+                        );
+                    }
 
                     let tile_pos = move_.tile_render_location(zoom);
                     let rounded_pos = tile_pos.to_physical_precise_round(scale).to_logical(scale);
@@ -4455,6 +4612,20 @@ impl<W: LayoutElement> Layout<W> {
                 ws.set_fullscreen(window, false);
                 ws.set_maximized(window, false);
 
+                // Remember where the tile is picked up from, now that unfullscreening has put it
+                // in its real layer and before it leaves the workspace.
+                let (origin_output_name, origin_workspace_id, origin_anchor) = self
+                    .workspaces()
+                    .find(|(_, _, ws)| ws.has_window(window))
+                    .map(|(mon, _, ws)| {
+                        (
+                            mon.map(|mon| mon.output_name().clone()),
+                            ws.id(),
+                            ws.capture_restore_anchor(window),
+                        )
+                    })
+                    .unwrap();
+
                 let RemovedTile {
                     mut tile,
                     width,
@@ -4498,6 +4669,12 @@ impl<W: LayoutElement> Layout<W> {
                     pointer_ratio_within_window,
                     output_config,
                     workspace_config,
+                    origin: MoveOrigin {
+                        output_name: origin_output_name,
+                        workspace_id: origin_workspace_id,
+                        restore_anchor: origin_anchor,
+                        is_floating,
+                    },
                 };
 
                 if let Some((tile_pos, zoom)) = tile_pos {
@@ -4831,6 +5008,109 @@ impl<W: LayoutElement> Layout<W> {
                 );
             }
         }
+    }
+
+    /// Ends a move in `Moving` state by minimizing the moved window instead of inserting it.
+    ///
+    /// Returns `false`, changing nothing, when there is no such move for `window`; a move still
+    /// below the drag threshold is not one. The moved tile goes straight to the minimized set
+    /// without passing through a workspace, and the rest of its visible transient family goes
+    /// with it, as [`Self::minimize_window`] would take it. The restore anchor of the moved
+    /// window is the place it was picked up from, not where it is now.
+    pub fn interactive_move_end_minimizing(&mut self, window: &W::Id) -> bool {
+        let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move else {
+            return false;
+        };
+        if move_.tile.window().id() != window {
+            return false;
+        }
+
+        // Settle everything that can refuse before taking the move, so a refusal changes nothing.
+        let Some((family, group_leader)) = self.visible_family(window) else {
+            return false;
+        };
+        let others = family
+            .iter()
+            .filter(|member| *member != window)
+            .cloned()
+            .collect::<Vec<_>>();
+        let Some(mut placements) = self.workspace_placements(&others) else {
+            return false;
+        };
+
+        let Some(InteractiveMoveState::Moving(mut move_)) = self.interactive_move.take() else {
+            unreachable!()
+        };
+        let origin = move_.origin;
+
+        // The others were captured without the moved window among their neighbors. Put it back
+        // where its own anchor saw them, so the family restores in the order it had.
+        if let Some(origin_anchor) = &origin.restore_anchor {
+            for (member, placement) in others.iter().zip(&mut placements) {
+                if placement.workspace_id == origin.workspace_id {
+                    placement
+                        .restore_anchor
+                        .remember_neighbor(member, window, origin_anchor);
+                }
+            }
+        }
+        let mut placements = placements.into_iter();
+
+        // The same unlocking as in interactive_move_end().
+        for mon in self.monitors_mut() {
+            mon.dnd_scroll_gesture_end();
+        }
+        if !move_.is_floating {
+            for ws in self.workspaces_mut() {
+                ws.dnd_scroll_gesture_end();
+            }
+        }
+
+        // A tile held with a ghosting alpha would come back translucent.
+        move_.tile.ensure_alpha_animates_to_1();
+        move_.tile.window().output_leave(&move_.output);
+
+        let mut moved = Some((
+            RemovedTile {
+                tile: move_.tile,
+                width: move_.width,
+                is_full_width: move_.is_full_width,
+                is_floating: origin.is_floating,
+            },
+            RestorePlacement {
+                output_name: origin.output_name,
+                workspace_id: origin.workspace_id,
+                restore_anchor: origin
+                    .restore_anchor
+                    .unwrap_or_else(|| RestoreAnchor::without_neighbors(origin.is_floating)),
+            },
+        ));
+
+        // Hold the family in its own order: restoring relies on it.
+        for member in family {
+            if &member == window {
+                let (removed, placement) = moved.take().expect("a family lists a window once");
+                self.hold_removed_tile(removed, group_leader.clone(), placement);
+            } else {
+                let placement = placements.next().expect("one placement per other member");
+                self.hold_workspace_tile(&member, group_leader.clone(), placement);
+            }
+        }
+
+        true
+    }
+
+    /// The output under the pointer of a move in `Moving` state, and the pointer position on it.
+    ///
+    /// Both are what the last [`Self::interactive_move_update`] gave. The position is in logical
+    /// coordinates relative to the top-left corner of that output, and the overview zoom does not
+    /// scale it. The output can have been disconnected since.
+    pub fn interactive_move_pointer(&self) -> Option<(&Output, Point<f64, Logical>)> {
+        let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move else {
+            return None;
+        };
+
+        Some((&move_.output, move_.pointer_pos_within_output))
     }
 
     pub fn interactive_move_is_moving_above_output(&self, output: &Output) -> bool {
