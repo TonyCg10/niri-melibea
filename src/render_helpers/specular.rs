@@ -38,30 +38,26 @@ pub struct Mask {
 
 /// RGBA8, 255 inside the rects, 6 px padding; `None` for no rects or more than 16 M texels.
 pub fn build_mask(rects: &[Rectangle<i32, Logical>]) -> Option<Mask> {
-    let mut rects = rects
-        .iter()
-        .filter(|r| r.size.w > 0 && r.size.h > 0)
-        .peekable();
-    rects.peek()?;
-
-    let (mut x0, mut y0, mut x1, mut y1) = (i64::MAX, i64::MAX, i64::MIN, i64::MIN);
-    let rects: Vec<_> = rects.collect();
-    for r in &rects {
-        x0 = x0.min(i64::from(r.loc.x));
-        y0 = y0.min(i64::from(r.loc.y));
-        x1 = x1.max(i64::from(r.loc.x) + i64::from(r.size.w));
-        y1 = y1.max(i64::from(r.loc.y) + i64::from(r.size.h));
-    }
+    let rects = || rects.iter().filter(|r| r.size.w > 0 && r.size.h > 0);
     let pad = i64::from(PAD);
-    let (x0, y0) = (x0 - pad, y0 - pad);
-    let (w, h) = (x1 + pad - x0, y1 + pad - y0);
-    if w * h > MAX_TEXELS || x0 < i64::from(i32::MIN) || y0 < i64::from(i32::MIN) {
+    let x0 = rects().map(|r| i64::from(r.loc.x)).min()? - pad;
+    let y0 = rects().map(|r| i64::from(r.loc.y)).min()? - pad;
+    let x1 = rects()
+        .map(|r| i64::from(r.loc.x) + i64::from(r.size.w))
+        .max()?
+        + pad;
+    let y1 = rects()
+        .map(|r| i64::from(r.loc.y) + i64::from(r.size.h))
+        .max()?
+        + pad;
+    let (w, h) = (x1 - x0, y1 - y0);
+    if w * h > MAX_TEXELS {
         return None;
     }
 
     let (wu, hu) = (w as usize, h as usize);
     let mut data = vec![0u8; wu * hu * 4];
-    for r in rects {
+    for r in rects() {
         let rx = (i64::from(r.loc.x) - x0) as usize;
         let ry = (i64::from(r.loc.y) - y0) as usize;
         for y in ry..ry + r.size.h as usize {
@@ -231,9 +227,6 @@ pub fn render_for_surface(
     light: (f32, f32),
     push: &mut dyn FnMut(SpecularRenderElement),
 ) {
-    if light.0 <= 0. && light.1 <= 0. {
-        return;
-    }
     let Some(program) = Shaders::get(renderer).specular.clone() else {
         return;
     };
