@@ -18,9 +18,9 @@ use smithay::utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Size, T
 use smithay::wayland::compositor::with_states;
 use wayland_server::protocol::wl_surface::WlSurface;
 
+use super::shadow_cutout::blur_region_in_surface;
 use super::texture::{TextureBuffer, TextureRenderElement};
 use crate::backend::tty::{TtyFrame, TtyRenderer, TtyRendererError};
-use crate::handlers::background_effect::get_cached_blur_region;
 use crate::render_helpers::renderer::AsGlesFrame as _;
 use crate::render_helpers::shaders::Shaders;
 
@@ -51,7 +51,8 @@ pub fn build_mask(rects: &[Rectangle<i32, Logical>]) -> Option<Mask> {
         .max()?
         + pad;
     let (w, h) = (x1 - x0, y1 - y0);
-    if w * h > MAX_TEXELS {
+    // Each side is checked first: the product of two unclamped sides can overflow.
+    if w > MAX_TEXELS || h > MAX_TEXELS || w * h > MAX_TEXELS {
         return None;
     }
 
@@ -225,6 +226,7 @@ pub fn render_for_surface(
     loc: Point<f64, Logical>,
     scale: f64,
     light: (f32, f32),
+    alpha: f32,
     push: &mut dyn FnMut(SpecularRenderElement),
 ) {
     let Some(program) = Shaders::get(renderer).specular.clone() else {
@@ -232,7 +234,7 @@ pub fn render_for_surface(
     };
 
     with_states(surface, |states| {
-        let Some(rects) = get_cached_blur_region(states) else {
+        let Some(rects) = blur_region_in_surface(states) else {
             return;
         };
         if rects.is_empty() {
@@ -274,7 +276,7 @@ pub fn render_for_surface(
         let inner = TextureRenderElement::from_texture_buffer(
             buffer.clone(),
             location,
-            1.,
+            alpha,
             None,
             None,
             Kind::Unspecified,
@@ -324,6 +326,12 @@ mod tests {
         assert!(build_mask(&[]).is_none());
         assert!(build_mask(&[rect(0, 0, 0, 10)]).is_none());
         assert!(build_mask(&[rect(0, 0, 10_000, 10_000)]).is_none());
+        // Sides whose product overflows an i64.
+        assert!(build_mask(&[
+            rect(i32::MIN, i32::MIN, 1, 1),
+            rect(i32::MAX - 8, i32::MAX - 18, 1, 1)
+        ])
+        .is_none());
     }
 
     #[test]

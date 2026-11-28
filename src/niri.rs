@@ -127,7 +127,6 @@ use crate::dbus::gnome_shell_introspect::{self, IntrospectToNiri, NiriToIntrospe
 #[cfg(feature = "dbus")]
 use crate::dbus::gnome_shell_screenshot::{NiriToScreenshot, ScreenshotToNiri};
 use crate::frame_clock::FrameClock;
-use crate::handlers::background_effect::get_cached_blur_region;
 use crate::handlers::{configure_lock_surface, XDG_ACTIVATION_TOKEN_TIMEOUT};
 use crate::input::pick_color_grab::PickColorGrab;
 use crate::input::scroll_swipe_gesture::ScrollSwipeGesture;
@@ -4324,11 +4323,22 @@ impl Niri {
         let layer_map = layer_map_for_output(output);
         let mut out = Vec::new();
         let mut add = |surface: &WlSurface, offset: Point<f64, Logical>| {
-            if let Some(rects) = with_states(surface, get_cached_blur_region) {
+            if let Some(rects) = with_states(surface, shadow_cutout::blur_region_in_surface) {
                 shadow_cutout::push_rects(&mut out, &rects, offset, scale);
             }
         };
-        for surface in layer_map.layers() {
+
+        // Only layers drawn above the windows: a hole under anything else would show.
+        let above_top = self
+            .layout
+            .monitor_for_output(output)
+            .is_some_and(|mon| mon.render_above_top_layer());
+        let top = (!above_top).then(|| layer_map.layers_on(Layer::Top));
+        let layers = layer_map
+            .layers_on(Layer::Overlay)
+            .chain(top.into_iter().flatten());
+
+        for surface in layers {
             let Some(mapped) = self.mapped_layer_surfaces.get(surface) else {
                 continue;
             };
@@ -4336,12 +4346,19 @@ impl Niri {
                 continue;
             };
             let rules = mapped.rules();
-            let loc = geo.loc.to_f64();
-            if rules.background_effect.window_shadows == Some(false) {
+            let loc = geo.loc.to_f64() + mapped.bob_offset();
+            let cuts = |effect: &niri_config::BackgroundEffect| {
+                effect.window_shadows == Some(false) && effect.blur != Some(false)
+            };
+            if cuts(&rules.background_effect) {
                 add(surface.wl_surface(), loc);
             }
-            if rules.popups.background_effect.window_shadows == Some(false) {
+            if cuts(&rules.popups.background_effect) {
                 for (popup, offset) in PopupManager::popups_for_surface(surface.wl_surface()) {
+                    // IME pop-ups do not follow the pop-up rules.
+                    if !matches!(popup, smithay::desktop::PopupKind::Xdg(_)) {
+                        continue;
+                    }
                     let off = loc + (offset - popup.geometry().loc).to_f64();
                     add(popup.wl_surface(), off);
                 }

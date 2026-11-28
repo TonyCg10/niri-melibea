@@ -214,6 +214,7 @@ impl MappedLayer {
                 loc,
                 self.scale,
                 light,
+                alpha,
                 &mut |elem| push(elem.into()),
             );
         }
@@ -313,6 +314,7 @@ impl MappedLayer {
                     loc,
                     self.scale,
                     light,
+                    alpha,
                     &mut |elem| push(elem.into()),
                 );
             }

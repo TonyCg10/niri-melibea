@@ -1660,6 +1660,8 @@ impl<W: LayoutElement> Tile<W> {
         self.window().set_offscreen_data(None);
 
         if let Some(open) = &self.open_animation {
+            // The cutout is in output coordinates; an offscreen is not.
+            let _no_cutout = shadow_cutout::set_current(None);
             let mut ctx = ctx.as_gles();
             let mut elements = Vec::new();
             self.render_inner(
@@ -1688,6 +1690,7 @@ impl<W: LayoutElement> Tile<W> {
                 }
             }
         } else if let Some(alpha) = &self.alpha_animation {
+            let _no_cutout = shadow_cutout::set_current(None);
             let mut ctx = ctx.as_gles();
             let mut elements = Vec::new();
             self.render_inner(
