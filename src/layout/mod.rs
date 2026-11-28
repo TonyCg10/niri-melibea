@@ -467,6 +467,8 @@ struct InteractiveMoveData<W: LayoutElement> {
     /// A move that ends by minimizing the window restores it here rather than where it was
     /// dropped.
     pub(self) origin: MoveOrigin<W::Id>,
+    /// Whether the overview was open when the move entered `Moving`.
+    pub(self) began_in_overview: bool,
 }
 
 /// The place an interactively moved tile left when it was picked up.
@@ -4684,6 +4686,7 @@ impl<W: LayoutElement> Layout<W> {
                     pointer_ratio_within_window,
                     output_config,
                     workspace_config,
+                    began_in_overview: self.overview_open,
                     origin: MoveOrigin {
                         output_name: origin_output_name,
                         workspace_id: origin_workspace_id,
@@ -5126,6 +5129,24 @@ impl<W: LayoutElement> Layout<W> {
         };
 
         Some((&move_.output, move_.pointer_pos_within_output))
+    }
+
+    /// The window of a move in `Moving` state.
+    pub fn interactive_moving_window(&self) -> Option<&W> {
+        let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move else {
+            return None;
+        };
+
+        Some(move_.tile.window())
+    }
+
+    /// True if a move in `Moving` state began while the overview was open.
+    pub fn interactive_move_began_in_overview(&self) -> bool {
+        let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move else {
+            return false;
+        };
+
+        move_.began_in_overview
     }
 
     /// True while a move in `Moving` state has its pointer inside the configured drop zone of the

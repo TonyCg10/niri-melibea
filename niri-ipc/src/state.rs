@@ -418,4 +418,33 @@ mod tests {
         };
         assert_eq!(replicated, &state.windows);
     }
+
+    #[test]
+    fn interactive_move_events_are_not_kept_as_state() {
+        let mut state = super::EventStreamState::default();
+        let before = state.replicate().len();
+
+        for event in [
+            Event::InteractiveMoveStarted {
+                window: 1,
+                output: "DP-1".into(),
+                in_zone: false,
+            },
+            Event::InteractiveMoveChanged {
+                window: 1,
+                output: "DP-2".into(),
+                in_zone: true,
+            },
+            Event::InteractiveMoveEnded {
+                window: 1,
+                minimized: true,
+            },
+        ] {
+            assert!(
+                state.apply(event).is_some(),
+                "no state part keeps a move event"
+            );
+        }
+        assert_eq!(state.replicate().len(), before);
+    }
 }

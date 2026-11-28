@@ -340,3 +340,194 @@ fn an_anchor_outside_the_output_falls_back_to_the_generic_transition_and_still_m
     assert!(f.niri().layout.is_minimized(&window));
     assert!(ipc_minimized(&mut f, id).is_some());
 }
+
+/// `Event` has no `PartialEq` upstream; events are compared through their `Debug` form.
+#[derive(Debug)]
+struct Evs(Vec<niri_ipc::Event>);
+
+impl PartialEq for Evs {
+    fn eq(&self, other: &Self) -> bool {
+        format!("{:?}", self.0) == format!("{:?}", other.0)
+    }
+}
+
+/// Refreshes the IPC state and returns the move events sent since the last call.
+fn move_events_since(
+    f: &mut Fixture,
+    rx: &async_channel::Receiver<niri_ipc::Event>,
+) -> Vec<niri_ipc::Event> {
+    f.niri_state().ipc_refresh_interactive_move();
+    let mut events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        if matches!(
+            event,
+            niri_ipc::Event::InteractiveMoveStarted { .. }
+                | niri_ipc::Event::InteractiveMoveChanged { .. }
+                | niri_ipc::Event::InteractiveMoveEnded { .. }
+        ) {
+            events.push(event);
+        }
+    }
+    events
+}
+
+#[test]
+fn a_drop_in_the_zone_is_reported_from_start_to_minimized_end() {
+    use niri_ipc::Event;
+
+    let mut f = fixture(config_with_zone(), (1920, 1080));
+    let rx = f.niri().ipc_server.as_ref().unwrap().subscribe_for_test();
+    let client = f.add_client();
+    map_window(&mut f, client);
+    let (window, id) = visible_window(&mut f, 0);
+
+    drag(&mut f, &window, (960., 540.), (600., 300.));
+    assert_eq!(
+        Evs(move_events_since(&mut f, &rx)),
+        Evs(vec![Event::InteractiveMoveStarted {
+            window: id,
+            output: "headless-1".into(),
+            in_zone: false
+        }])
+    );
+    assert!(move_events_since(&mut f, &rx).is_empty());
+
+    let state = f.niri_state();
+    let pointer = state.niri.seat.get_pointer().unwrap();
+    pointer.motion(
+        state,
+        None,
+        &MotionEvent {
+            location: Point::from((50., 1060.)),
+            serial: SERIAL_COUNTER.next_serial(),
+            time: 3,
+        },
+    );
+    pointer.frame(state);
+    assert_eq!(
+        Evs(move_events_since(&mut f, &rx)),
+        Evs(vec![Event::InteractiveMoveChanged {
+            window: id,
+            output: "headless-1".into(),
+            in_zone: true
+        }])
+    );
+
+    release(&mut f);
+    assert_eq!(
+        Evs(move_events_since(&mut f, &rx)),
+        Evs(vec![Event::InteractiveMoveEnded {
+            window: id,
+            minimized: true
+        }])
+    );
+    assert_eq!(f.niri().interactive_move_minimized_window, None);
+    assert!(move_events_since(&mut f, &rx).is_empty());
+}
+
+#[test]
+fn a_drop_outside_the_zone_ends_the_report_as_not_minimized() {
+    use niri_ipc::Event;
+
+    let mut f = fixture(config_with_zone(), (1920, 1080));
+    let rx = f.niri().ipc_server.as_ref().unwrap().subscribe_for_test();
+    let client = f.add_client();
+    map_window(&mut f, client);
+    let (window, id) = visible_window(&mut f, 0);
+
+    drag(&mut f, &window, (960., 540.), (600., 300.));
+    move_events_since(&mut f, &rx);
+    release(&mut f);
+    assert_eq!(
+        Evs(move_events_since(&mut f, &rx)),
+        Evs(vec![Event::InteractiveMoveEnded {
+            window: id,
+            minimized: false
+        }])
+    );
+}
+
+#[test]
+fn without_the_config_block_a_move_sends_no_event_and_keeps_no_state() {
+    let mut f = fixture(Config::default(), (1920, 1080));
+    let rx = f.niri().ipc_server.as_ref().unwrap().subscribe_for_test();
+    let client = f.add_client();
+    map_window(&mut f, client);
+    let (window, _) = visible_window(&mut f, 0);
+
+    drag(&mut f, &window, (960., 540.), (50., 1060.));
+    assert!(move_events_since(&mut f, &rx).is_empty());
+    assert!(f
+        .niri()
+        .ipc_server
+        .as_ref()
+        .unwrap()
+        .move_snapshot()
+        .is_none());
+    release(&mut f);
+    assert!(move_events_since(&mut f, &rx).is_empty());
+}
+
+#[test]
+fn removing_the_block_during_a_move_ends_the_report() {
+    use niri_ipc::Event;
+
+    let mut f = fixture(config_with_zone(), (1920, 1080));
+    let rx = f.niri().ipc_server.as_ref().unwrap().subscribe_for_test();
+    let client = f.add_client();
+    map_window(&mut f, client);
+    let (window, id) = visible_window(&mut f, 0);
+
+    drag(&mut f, &window, (960., 540.), (50., 1060.));
+    assert_eq!(move_events_since(&mut f, &rx).len(), 1);
+
+    f.niri().config.borrow_mut().minimize_drop_zone = None;
+    assert_eq!(
+        Evs(move_events_since(&mut f, &rx)),
+        Evs(vec![Event::InteractiveMoveEnded {
+            window: id,
+            minimized: false
+        }])
+    );
+    release(&mut f);
+    assert!(move_events_since(&mut f, &rx).is_empty());
+}
+
+#[test]
+fn a_move_that_began_with_the_overview_open_sends_nothing() {
+    let mut f = fixture(config_with_zone(), (1920, 1080));
+    let rx = f.niri().ipc_server.as_ref().unwrap().subscribe_for_test();
+    let client = f.add_client();
+    map_window(&mut f, client);
+    let (window, _) = visible_window(&mut f, 0);
+
+    f.niri().layout.toggle_overview();
+    drag(&mut f, &window, (960., 540.), (50., 1060.));
+    assert!(f.niri().layout.interactive_move_began_in_overview());
+    assert!(move_events_since(&mut f, &rx).is_empty());
+    release(&mut f);
+    assert!(move_events_since(&mut f, &rx).is_empty());
+}
+
+#[test]
+fn opening_the_overview_mid_move_keeps_reporting_with_the_zone_off() {
+    use niri_ipc::Event;
+
+    let mut f = fixture(config_with_zone(), (1920, 1080));
+    let rx = f.niri().ipc_server.as_ref().unwrap().subscribe_for_test();
+    let client = f.add_client();
+    map_window(&mut f, client);
+    let (window, id) = visible_window(&mut f, 0);
+
+    drag(&mut f, &window, (960., 540.), (50., 1060.));
+    move_events_since(&mut f, &rx);
+    f.niri().layout.toggle_overview();
+    assert_eq!(
+        Evs(move_events_since(&mut f, &rx)),
+        Evs(vec![Event::InteractiveMoveChanged {
+            window: id,
+            output: "headless-1".into(),
+            in_zone: false
+        }])
+    );
+}

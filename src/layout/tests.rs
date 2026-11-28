@@ -4814,6 +4814,44 @@ fn interactive_move_pointer_is_the_output_local_pointer_of_a_moving_window() {
     assert_eq!(pos, Point::from((37., 695.)));
 }
 
+#[test]
+fn interactive_moving_window_is_the_window_of_a_move_in_moving_state() {
+    let mut layout = three_columns();
+    assert!(layout.interactive_moving_window().is_none());
+
+    check_ops_on_layout(
+        &mut layout,
+        [Op::InteractiveMoveBegin {
+            window: 2,
+            output_idx: 1,
+            px: 0.,
+            py: 0.,
+        }],
+    );
+    assert!(layout.interactive_moving_window().is_none());
+
+    drag_window(&mut layout, 2, 37., 695.);
+    assert_eq!(layout.interactive_moving_window().map(|w| *w.id()), Some(2));
+    assert!(!layout.interactive_move_began_in_overview());
+}
+
+#[test]
+fn a_move_remembers_whether_the_overview_was_open_when_it_started() {
+    let mut layout = three_columns();
+    check_ops_on_layout(&mut layout, [Op::ToggleOverview]);
+    drag_window(&mut layout, 2, 37., 695.);
+    assert!(layout.interactive_move_began_in_overview());
+
+    // Closing the overview mid-move does not rewrite the past.
+    check_ops_on_layout(&mut layout, [Op::ToggleOverview]);
+    assert!(layout.interactive_move_began_in_overview());
+
+    let mut layout = three_columns();
+    drag_window(&mut layout, 2, 37., 695.);
+    check_ops_on_layout(&mut layout, [Op::ToggleOverview]);
+    assert!(!layout.interactive_move_began_in_overview());
+}
+
 fn test_drop_zone() -> niri_config::MinimizeDropZone {
     niri_config::MinimizeDropZone {
         corner: niri_config::DropZoneCorner::BottomLeft,

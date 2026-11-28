@@ -1894,6 +1894,37 @@ pub enum Event {
         /// Stream ID of the stopped screencast.
         stream_id: u64,
     },
+    /// An interactive window move started.
+    ///
+    /// Only sent while the `minimize-drop-zone` config block is set. A move that starts with the
+    /// overview open sends no move events at all.
+    InteractiveMoveStarted {
+        /// Id of the window being moved.
+        window: u64,
+        /// Connector name of the output under the pointer.
+        output: String,
+        /// Whether releasing the window now would minimize it into the drop zone.
+        in_zone: bool,
+    },
+    /// The output under the pointer, or whether it is in the drop zone, changed during an
+    /// interactive window move.
+    ///
+    /// Pointer positions are not streamed.
+    InteractiveMoveChanged {
+        /// Id of the window being moved.
+        window: u64,
+        /// Connector name of the output under the pointer.
+        output: String,
+        /// Whether releasing the window now would minimize it into the drop zone.
+        in_zone: bool,
+    },
+    /// An interactive window move ended.
+    InteractiveMoveEnded {
+        /// Id of the window that was moved.
+        window: u64,
+        /// Whether the move ended by minimizing the window into the drop zone.
+        minimized: bool,
+    },
 }
 
 impl From<Duration> for Timestamp {
@@ -2358,6 +2389,45 @@ mod tests {
             Action::RestoreWindow {
                 id: 42,
                 transition: Some(WindowTransition::Disabled)
+            }
+        ));
+    }
+
+    #[test]
+    fn interactive_move_events_use_the_documented_wire_form() {
+        let started = Event::InteractiveMoveStarted {
+            window: 7,
+            output: "DP-1".into(),
+            in_zone: false,
+        };
+        assert_eq!(
+            serde_json::to_string(&started).unwrap(),
+            r#"{"InteractiveMoveStarted":{"window":7,"output":"DP-1","in_zone":false}}"#
+        );
+        let changed = Event::InteractiveMoveChanged {
+            window: 7,
+            output: "DP-1".into(),
+            in_zone: true,
+        };
+        assert_eq!(
+            serde_json::to_string(&changed).unwrap(),
+            r#"{"InteractiveMoveChanged":{"window":7,"output":"DP-1","in_zone":true}}"#
+        );
+        let ended = Event::InteractiveMoveEnded {
+            window: 7,
+            minimized: true,
+        };
+        let encoded = serde_json::to_string(&ended).unwrap();
+        assert_eq!(
+            encoded,
+            r#"{"InteractiveMoveEnded":{"window":7,"minimized":true}}"#
+        );
+        let decoded: Event = serde_json::from_str(&encoded).unwrap();
+        assert!(matches!(
+            decoded,
+            Event::InteractiveMoveEnded {
+                window: 7,
+                minimized: true
             }
         ));
     }
