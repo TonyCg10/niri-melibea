@@ -35,6 +35,7 @@
 * [Animations](./Configuration:-Animations.md)
 * [Gestures](./Configuration:-Gestures.md)
 * [Recent Windows](./Configuration:-Recent-Windows.md)
+* [Minimize Drop Zone](./Configuration:-Minimize-Drop-Zone.md)
 * [Debug Options](./Configuration:-Debug-Options.md)
 * [Include](./Configuration:-Include.md)
 
