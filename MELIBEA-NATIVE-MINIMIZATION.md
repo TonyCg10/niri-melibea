@@ -48,8 +48,9 @@ Do not install this build as the main compositor yet. Test it nested first.
   and starts niri's existing close visual before the tiles leave their
   workspaces. Restore first reestablishes authoritative layout state and then
   starts the existing open visual for every restored member. Both directions
-  are compositor-local and use the configured niri animation timing; neither
-  delays or owns the minimized lifecycle.
+  are compositor-local and neither delays or owns the minimized lifecycle.
+  Ordinary transitions use the configured niri animation timing. Anchored
+  transitions travel on a fixed 450 ms curve.
 
 Experimental actions:
 
@@ -174,10 +175,11 @@ touching the real session.
 
 - Normal `Windows` IPC reports minimize and restore as close and open. Native
   consumers must use the dedicated minimized query and event snapshot.
-- The current minimize/restore visual is compositor-local and deliberately
-  reuses niri's generic close/open effects. A geometry-aware trajectory to and
-  from Celestina's real bubble anchor remains pending until the versioned shell
-  contract supplies that anchor; niri must not guess a shell coordinate.
+- The minimize/restore visual is compositor-local. Anchored transitions travel
+  on a curve to and from the anchor niri is given; unanchored ones reuse niri's
+  generic close/open effects. Celestina's real bubble anchor remains pending
+  until the versioned shell contract supplies that anchor; niri must not guess
+  a shell coordinate.
 - Celestina does not yet render the protocol-v1 projection as bubbles. That is
   presentation work in the separate shell repository, not missing compositor
   lifecycle authority.

@@ -48,6 +48,48 @@ pub struct IpcServer {
     pub socket_path: Option<PathBuf>,
     event_streams: Rc<RefCell<Vec<EventStreamSender>>>,
     event_stream_state: Rc<RefCell<EventStreamState>>,
+    /// What the last refresh reported of an interactive move. Not part of the replicated state.
+    move_snapshot: RefCell<Option<MoveSnapshot>>,
+}
+
+/// What the event stream last said about an interactive move.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MoveSnapshot {
+    pub window: u64,
+    pub output: String,
+    pub in_zone: bool,
+}
+
+/// Events for one refresh. `minimized` says how a move that just ended, ended.
+pub fn move_events(
+    prev: Option<&MoveSnapshot>,
+    now: Option<&MoveSnapshot>,
+    minimized: bool,
+) -> Vec<Event> {
+    let started = |s: &MoveSnapshot| Event::InteractiveMoveStarted {
+        window: s.window,
+        output: s.output.clone(),
+        in_zone: s.in_zone,
+    };
+    let ended = |s: &MoveSnapshot, minimized| Event::InteractiveMoveEnded {
+        window: s.window,
+        minimized,
+    };
+
+    match (prev, now) {
+        (None, None) => vec![],
+        (None, Some(now)) => vec![started(now)],
+        (Some(prev), None) => vec![ended(prev, minimized)],
+        (Some(prev), Some(now)) if prev.window != now.window => {
+            vec![ended(prev, minimized), started(now)]
+        }
+        (Some(prev), Some(now)) if prev == now => vec![],
+        (Some(_), Some(now)) => vec![Event::InteractiveMoveChanged {
+            window: now.window,
+            output: now.output.clone(),
+            in_zone: now.in_zone,
+        }],
+    }
 }
 
 struct ClientCtx {
@@ -109,6 +151,7 @@ impl IpcServer {
             socket_path,
             event_streams: Rc::new(RefCell::new(Vec::new())),
             event_stream_state: Rc::new(RefCell::new(EventStreamState::default())),
+            move_snapshot: RefCell::new(None),
         })
     }
 
@@ -142,6 +185,22 @@ impl IpcServer {
     pub fn window_record(&self, id: u64) -> Option<niri_ipc::Window> {
         let state = self.event_stream_state.borrow();
         state.windows.windows.get(&id).cloned()
+    }
+
+    /// Registers an event stream client and returns what it would receive.
+    pub fn subscribe_for_test(&self) -> Receiver<Event> {
+        let (events_tx, events_rx) = async_channel::bounded(EVENT_STREAM_BUFFER_SIZE);
+        let (disconnect_tx, _disconnect_rx) = async_channel::bounded(1);
+        self.event_streams.borrow_mut().push(EventStreamSender {
+            events: events_tx,
+            disconnect: disconnect_tx,
+        });
+        events_rx
+    }
+
+    /// What the last refresh reported of an interactive move.
+    pub fn move_snapshot(&self) -> Option<MoveSnapshot> {
+        self.move_snapshot.borrow().clone()
     }
 
     /// The minimized-window record an IPC client would currently see.
@@ -1089,6 +1148,45 @@ impl State {
         server.send_event(event);
     }
 
+    /// Reports interactive window moves, while the `minimize-drop-zone` block is configured.
+    ///
+    /// A move that began with the overview open is not reported at all. The "ended by
+    /// minimizing" fact is taken here on every refresh, so a stale value never marks a later move.
+    pub fn ipc_refresh_interactive_move(&mut self) {
+        let minimized_id = self.niri.interactive_move_minimized_window.take();
+        let Some(server) = &self.niri.ipc_server else {
+            return;
+        };
+
+        let now = if self.niri.config.borrow().minimize_drop_zone.is_some()
+            && !self.niri.layout.interactive_move_began_in_overview()
+        {
+            self.niri
+                .layout
+                .interactive_move_pointer()
+                .zip(self.niri.layout.interactive_moving_window())
+                .map(|((output, _), mapped)| MoveSnapshot {
+                    window: mapped.id().get(),
+                    output: output.name(),
+                    in_zone: self.niri.layout.interactive_move_in_drop_zone(),
+                })
+        } else {
+            None
+        };
+
+        let mut prev = server.move_snapshot.borrow_mut();
+        let minimized = prev
+            .as_ref()
+            .is_some_and(|prev| minimized_id == Some(prev.window));
+        let events = move_events(prev.as_ref(), now.as_ref(), minimized);
+        *prev = now;
+        drop(prev);
+
+        for event in events {
+            server.send_event(event);
+        }
+    }
+
     pub fn ipc_binding_mode_changed(&mut self) {
         let Some(server) = &self.niri.ipc_server else {
             return;
@@ -1260,5 +1358,96 @@ impl State {
         let event = Event::ScreenshotCaptured { path };
         state.apply(event.clone());
         server.send_event(event);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `Event` has no `PartialEq` upstream; events are compared through their `Debug` form.
+    #[derive(Debug)]
+    struct Evs(Vec<Event>);
+
+    impl PartialEq for Evs {
+        fn eq(&self, other: &Self) -> bool {
+            format!("{:?}", self.0) == format!("{:?}", other.0)
+        }
+    }
+
+    fn snap(window: u64, output: &str, in_zone: bool) -> MoveSnapshot {
+        MoveSnapshot {
+            window,
+            output: output.to_owned(),
+            in_zone,
+        }
+    }
+
+    fn started(window: u64, output: &str, in_zone: bool) -> Event {
+        Event::InteractiveMoveStarted {
+            window,
+            output: output.to_owned(),
+            in_zone,
+        }
+    }
+
+    #[test]
+    fn a_new_move_starts() {
+        let events = move_events(None, Some(&snap(7, "DP-1", false)), false);
+        assert_eq!(Evs(events), Evs(vec![started(7, "DP-1", false)]));
+    }
+
+    #[test]
+    fn an_unchanged_move_is_silent() {
+        let s = snap(7, "DP-1", true);
+        assert!(move_events(Some(&s), Some(&s), false).is_empty());
+        assert!(move_events(None, None, false).is_empty());
+        assert!(move_events(None, None, true).is_empty());
+    }
+
+    #[test]
+    fn a_new_output_or_zone_flag_changes_the_move() {
+        let prev = snap(7, "DP-1", false);
+        for now in [snap(7, "DP-2", false), snap(7, "DP-1", true)] {
+            let events = move_events(Some(&prev), Some(&now), false);
+            assert_eq!(
+                Evs(events),
+                Evs(vec![Event::InteractiveMoveChanged {
+                    window: 7,
+                    output: now.output.clone(),
+                    in_zone: now.in_zone,
+                }])
+            );
+        }
+    }
+
+    #[test]
+    fn a_move_ends_with_how_it_ended() {
+        let prev = snap(7, "DP-1", true);
+        for minimized in [true, false] {
+            assert_eq!(
+                Evs(move_events(Some(&prev), None, minimized)),
+                Evs(vec![Event::InteractiveMoveEnded {
+                    window: 7,
+                    minimized
+                }])
+            );
+        }
+    }
+
+    #[test]
+    fn another_window_ends_the_old_move_and_starts_the_new_one() {
+        let a = snap(7, "DP-1", true);
+        let b = snap(8, "DP-1", false);
+        assert_eq!(
+            Evs(move_events(Some(&a), Some(&b), false)),
+            Evs(vec![
+                Event::InteractiveMoveEnded {
+                    window: 7,
+                    minimized: false
+                },
+                started(8, "DP-1", false),
+            ])
+        );
     }
 }

@@ -28,6 +28,8 @@ You can get raw events from `niri msg --json event-stream`, or by connecting to 
 
 You can find the full list of events along with documentation [here](https://niri-wm.github.io/niri/niri_ipc/enum.Event.html).
 
+The interactive move events sent when `minimize-drop-zone` is set are described in [Minimize Drop Zone](./Configuration:-Minimize-Drop-Zone.md#ipc-events).
+
 ### Programmatic Access
 
 `niri msg --json` is a thin wrapper over writing and reading to a socket.

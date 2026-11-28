@@ -15,7 +15,9 @@ use smithay::utils::{Logical, Point, Rectangle, Scale, Size, Transform};
 use smithay::wayland::compositor::{Blocker, BlockerState};
 
 use crate::animation::Animation;
+use crate::layout::travel::{travel_blur_mix, travel_cross_fade, travel_frame, TRAVEL_BLUR};
 use crate::niri_render_elements;
+use crate::render_helpers::blur::{blur_with_margin, BlurredPicture};
 use crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement;
 use crate::render_helpers::shader_element::ShaderRenderElement;
 use crate::render_helpers::shaders::{mat3_uniform, ProgramType, Shaders};
@@ -61,6 +63,15 @@ pub struct ClosingWindow {
     /// `None` keeps niri's ordinary in-place close visual. `Some` replaces it with a
     /// compositor-local trajectory toward a shell-owned bubble rectangle.
     travel_to: Option<Rectangle<f64, Logical>>,
+
+    /// The scale the picture starts a travel at: 1, or what the drop zone's pull shrank the tile
+    /// to. Its opacity needs no counterpart, since the snapshot was drawn with the pull's alpha.
+    start_scale: f64,
+
+    /// `buffer` blurred with a transparent margin, and how much it should be offset, for a
+    /// travel to cross-fade into. `None` without a travel, a blur program, or when blurring
+    /// failed; the travel then draws the sharp picture alone.
+    blurred: Option<BlurredPicture>,
 
     /// The closing animation.
     anim_state: AnimationState,
@@ -108,6 +119,7 @@ impl ClosingWindow {
         geo_size: Size<f64, Logical>,
         pos: Point<f64, Logical>,
         travel_to: Option<Rectangle<f64, Logical>>,
+        start_scale: f64,
         blocker: TransactionBlocker,
         anim: Animation,
     ) -> anyhow::Result<Self> {
@@ -150,14 +162,24 @@ impl ClosingWindow {
             render_to_texture(snapshot.blocked_out_contents)
                 .context("error rendering blocked-out contents")?;
 
+        // Only the contents are blurred: the blocked-out pictures are drawn sharp, so a blurred
+        // picture never stands in for one that must stay blocked out.
+        let blurred = if travel_to.is_some() {
+            blur_travel_picture(renderer, &buffer, buffer_offset, scale)
+        } else {
+            None
+        };
+
         Ok(Self {
             buffer,
+            blurred,
             buffer_with_blocked_out_bg,
             blocked_out_buffer,
             block_out_from: snapshot.block_out_from,
             geo_size,
             pos,
             travel_to,
+            start_scale,
             buffer_offset,
             buffer_with_blocked_out_bg_offset,
             blocked_out_buffer_offset,
@@ -185,22 +207,50 @@ impl ClosingWindow {
         }
     }
 
+    /// Renders the closing window, pushing the topmost element first.
     pub fn render(
         &self,
         ctx: RenderCtx<GlesRenderer>,
         view_rect: Rectangle<f64, Logical>,
         scale: Scale<f64>,
-    ) -> ClosingWindowRenderElement {
-        let (buffer, offset) = if ctx.target.should_block_out(self.block_out_from) {
+        push: &mut dyn FnMut(ClosingWindowRenderElement),
+    ) {
+        // Only an anchored travel draws a second, blurred picture, over the sharp one.
+        if let Some((sharp, blurred)) = self.render_travel(ctx.target, view_rect, scale) {
+            if let Some(blurred) = blurred {
+                push(blurred);
+            }
+            push(sharp);
+            return;
+        }
+
+        push(self.render_in_place(ctx, view_rect, scale));
+    }
+
+    /// The picture to draw and how much it should be offset, for `target`.
+    fn buffer_for(
+        &self,
+        target: RenderTarget,
+    ) -> (&TextureBuffer<GlesTexture>, Point<f64, Logical>) {
+        if target.should_block_out(self.block_out_from) {
             (&self.blocked_out_buffer, self.blocked_out_buffer_offset)
-        } else if ctx.target != RenderTarget::Output && self.buffer_with_blocked_out_bg.is_some() {
+        } else if target != RenderTarget::Output && self.buffer_with_blocked_out_bg.is_some() {
             (
                 self.buffer_with_blocked_out_bg.as_ref().unwrap(),
                 self.buffer_with_blocked_out_bg_offset,
             )
         } else {
             (&self.buffer, self.buffer_offset)
-        };
+        }
+    }
+
+    fn render_in_place(
+        &self,
+        ctx: RenderCtx<GlesRenderer>,
+        view_rect: Rectangle<f64, Logical>,
+        scale: Scale<f64>,
+    ) -> ClosingWindowRenderElement {
+        let (buffer, offset) = self.buffer_for(ctx.target);
 
         let anim = match &self.anim_state {
             AnimationState::Waiting { .. } => {
@@ -231,13 +281,6 @@ impl ClosingWindow {
 
         let progress = anim.value();
         let clamped_progress = anim.clamped_value().clamp(0., 1.);
-
-        // An anchored close travels toward a shell-owned bubble rectangle. It deliberately skips
-        // the close shader: that shader is a dissolve authored for a window staying where it is,
-        // and it would fight a trajectory rather than compose with one.
-        if let Some(target) = self.travel_to {
-            return self.render_travel(buffer, offset, view_rect, scale, clamped_progress, target);
-        }
 
         if Shaders::get(ctx.renderer)
             .program(ProgramType::Close)
@@ -316,20 +359,31 @@ impl ClosingWindow {
         elem.into()
     }
 
-    /// Renders one frame of an anchored trajectory toward `target`.
+    /// Renders one frame of an anchored trajectory, or `None` without one or while waiting for
+    /// its transaction: the sharp picture, and the blurred one to draw over it.
     ///
-    /// `target` is view-local, while `self.pos` is content-space, so the window endpoint is
-    /// converted the same way the ordinary close path converts it. That keeps the bubble end of
-    /// the trajectory pinned to the screen even if the view scrolls mid-animation.
+    /// The bubble rectangle is view-local, while `self.pos` is content-space, so the window
+    /// endpoint is converted the same way the ordinary close path converts it. That keeps the
+    /// bubble end of the trajectory pinned to the screen even if the view scrolls mid-animation.
+    ///
+    /// An anchored close deliberately skips the close shader: that shader is a dissolve authored
+    /// for a window staying where it is, and it would fight a trajectory rather than compose with
+    /// one.
     fn render_travel(
         &self,
-        buffer: &TextureBuffer<GlesTexture>,
-        offset: Point<f64, Logical>,
+        render_target: RenderTarget,
         view_rect: Rectangle<f64, Logical>,
         scale: Scale<f64>,
-        progress: f64,
-        target: Rectangle<f64, Logical>,
-    ) -> ClosingWindowRenderElement {
+    ) -> Option<(
+        ClosingWindowRenderElement,
+        Option<ClosingWindowRenderElement>,
+    )> {
+        let target = self.travel_to?;
+        let AnimationState::Animating(anim) = &self.anim_state else {
+            return None;
+        };
+        let progress = anim.clamped_value().clamp(0., 1.);
+
         let center = self.geo_size.to_point().downscale(2.);
 
         let mut start = self.pos;
@@ -337,41 +391,85 @@ impl ClosingWindow {
         let start_center = start + center;
         let end_center = target.loc + target.size.to_point().downscale(2.);
 
-        let current_center = start_center + (end_center - start_center).upscale(progress);
-
         // A single factor keeps the aspect ratio intact; the smaller ratio guarantees the window
         // fits inside the bubble rather than overflowing it at the end of the travel.
         let shrink = f64::min(
             target.size.w / self.geo_size.w,
             target.size.h / self.geo_size.h,
         );
-        let factor = (1. + (shrink - 1.) * progress).max(0.);
+        let (current_center, factor) =
+            travel_frame(start_center, end_center, self.start_scale, shrink, progress);
 
-        let elem = TextureRenderElement::from_texture_buffer(
-            buffer.clone(),
-            Point::from((0., 0.)),
-            1. - progress as f32,
-            None,
-            None,
-            Kind::Unspecified,
-        );
-
-        let elem = PrimaryGpuTextureRenderElement(elem);
-        let elem = RescaleRenderElement::from_element(
-            elem,
-            (center - offset).to_physical_precise_round(scale),
-            factor,
-        );
-
-        // Rescaling happens about the geometry centre, so placing the element is a matter of
+        // Rescaling happens about the geometry centre, so placing a picture is a matter of
         // putting that centre on the interpolated point.
-        let location = current_center - center + offset;
-        let elem = RelocateRenderElement::from_element(
-            elem,
-            location.to_physical_precise_round(scale),
-            Relocate::Relative,
-        );
+        let place = |buffer: &TextureBuffer<GlesTexture>, offset: Point<f64, Logical>, alpha| {
+            let elem = TextureRenderElement::from_texture_buffer(
+                buffer.clone(),
+                Point::from((0., 0.)),
+                alpha as f32,
+                None,
+                None,
+                Kind::Unspecified,
+            );
 
-        elem.into()
+            let elem = PrimaryGpuTextureRenderElement(elem);
+            let elem = RescaleRenderElement::from_element(
+                elem,
+                (center - offset).to_physical_precise_round(scale),
+                factor,
+            );
+
+            let location = current_center - center + offset;
+            let elem = RelocateRenderElement::from_element(
+                elem,
+                location.to_physical_precise_round(scale),
+                Relocate::Relative,
+            );
+            ClosingWindowRenderElement::from(elem)
+        };
+
+        let alpha = 1. - progress;
+        let (buffer, offset) = self.buffer_for(render_target);
+        // The blurred picture is made from `self.buffer` only, so it stands in for nothing else.
+        let blurred = self
+            .blurred
+            .as_ref()
+            .filter(|_| std::ptr::eq(buffer, &self.buffer));
+        let Some((blurred, blurred_offset)) = blurred else {
+            return Some((place(buffer, offset, alpha), None));
+        };
+
+        let (sharp_alpha, blurred_alpha) = travel_cross_fade(alpha, travel_blur_mix(progress));
+        Some((
+            place(buffer, offset, sharp_alpha),
+            Some(place(blurred, *blurred_offset, blurred_alpha)),
+        ))
+    }
+}
+
+/// Blurs `buffer`, drawn at `offset`, for a travel to cross-fade into, returning the blurred
+/// picture and its offset. `None`, after a warning, when blurring fails, and silently when there
+/// is no blur program, whose absence niri already reported.
+fn blur_travel_picture(
+    renderer: &mut GlesRenderer,
+    buffer: &TextureBuffer<GlesTexture>,
+    offset: Point<f64, Logical>,
+    scale: Scale<f64>,
+) -> Option<BlurredPicture> {
+    let elem = TextureRenderElement::from_texture_buffer(
+        buffer.clone(),
+        Point::from((0., 0.)),
+        1.,
+        None,
+        None,
+        Kind::Unspecified,
+    );
+    let elem = PrimaryGpuTextureRenderElement(elem);
+    match blur_with_margin(renderer, &elem, scale, TRAVEL_BLUR) {
+        Ok(blurred) => blurred.map(|(blurred, loc)| (blurred, offset + loc)),
+        Err(err) => {
+            warn!("error blurring a travelling window, drawing it sharp: {err:?}");
+            None
+        }
     }
 }

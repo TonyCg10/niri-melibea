@@ -50,6 +50,7 @@ use self::spatial_movement_grab::SpatialMovementGrab;
 #[cfg(feature = "dbus")]
 use crate::dbus::freedesktop_a11y::KbMonBlock;
 use crate::layout::scrolling::ScrollDirection;
+use crate::layout::window_transition::ResolvedTransition;
 use crate::layout::{ActivateWindow, LayoutElement as _};
 use crate::niri::{CastTarget, PointerVisibility, State};
 use crate::ui::mru::{WindowMru, WindowMruUi};
@@ -138,15 +139,7 @@ impl State {
             return;
         }
 
-        let ids = self
-            .niri
-            .layout
-            .minimized_group_windows(&window)
-            .map(|mapped| mapped.id().get())
-            .collect::<Vec<_>>();
-        for id in ids {
-            self.niri.stop_casts_for_target(CastTarget::Window { id });
-        }
+        self.stop_casts_for_minimized_family(&window);
         self.maybe_warp_cursor_to_focus();
         self.niri.layer_shell_on_demand_focus = None;
         self.niri.queue_redraw_all();
@@ -224,40 +217,98 @@ impl State {
             .niri
             .layout
             .resolve_window_transition(window, transition);
-
-        if !resolved.is_disabled() {
-            let family = family
-                .into_iter()
-                .map(|window| {
-                    let output = self
-                        .niri
-                        .layout
-                        .windows()
-                        .find(|(_, mapped)| mapped.window == window)
-                        .and_then(|(monitor, _)| monitor.map(|monitor| monitor.output().clone()));
-                    (window, output)
-                })
-                .collect::<Vec<_>>();
-
-            for (window, output) in &family {
-                self.store_unmap_snapshot(window, output.as_ref());
-            }
-            let travel_to = resolved.anchor();
-            self.backend.with_primary_renderer(|renderer| {
-                for (window, _) in &family {
-                    self.niri.layout.start_close_animation_for_window(
-                        renderer,
-                        window,
-                        travel_to,
-                        TransactionBlocker::completed(),
-                    );
-                }
-            });
-        }
+        self.start_minimize_animations(family, resolved);
 
         let minimized = self.niri.layout.minimize_window(window);
         debug_assert!(minimized, "eligible minimization changed synchronously");
         minimized
+    }
+
+    /// Snapshots each member of a family about to be minimized and starts its close animation
+    /// toward the resolved target, unless motion is disabled.
+    ///
+    /// Must run while the family is still visible: snapshots and animations read the tiles where
+    /// they are now.
+    fn start_minimize_animations(&mut self, family: Vec<Window>, resolved: ResolvedTransition) {
+        if resolved.is_disabled() {
+            return;
+        }
+
+        let family = family
+            .into_iter()
+            .map(|window| {
+                let output = self
+                    .niri
+                    .layout
+                    .windows()
+                    .find(|(_, mapped)| mapped.window == window)
+                    .and_then(|(monitor, _)| monitor.map(|monitor| monitor.output().clone()));
+                (window, output)
+            })
+            .collect::<Vec<_>>();
+
+        for (window, output) in &family {
+            self.store_unmap_snapshot(window, output.as_ref());
+        }
+        let travel_to = resolved.anchor();
+        self.backend.with_primary_renderer(|renderer| {
+            for (window, _) in &family {
+                self.niri.layout.start_close_animation_for_window(
+                    renderer,
+                    window,
+                    travel_to,
+                    TransactionBlocker::completed(),
+                );
+            }
+        });
+    }
+
+    /// Stops the screencasts of every window in the minimized family of `window`.
+    fn stop_casts_for_minimized_family(&mut self, window: &Window) {
+        let ids = self
+            .niri
+            .layout
+            .minimized_group_windows(window)
+            .map(|mapped| mapped.id().get())
+            .collect::<Vec<_>>();
+        for id in ids {
+            self.niri.stop_casts_for_target(CastTarget::Window { id });
+        }
+    }
+
+    /// Ends the interactive move of `window` on release.
+    ///
+    /// Released inside the minimize drop zone, the window and its transient family are
+    /// minimized as the minimize action would take them, travelling toward the zone's anchor;
+    /// the moved window is never inserted at the drop position. Any other release, or a drop
+    /// the layout refuses, ends the move normally.
+    pub fn end_interactive_move(&mut self, window: &Window) {
+        if self.niri.layout.interactive_move_in_drop_zone() {
+            let family = self
+                .niri
+                .layout
+                .interactive_move_minimization_family(window);
+            if !family.is_empty() {
+                let id = self
+                    .niri
+                    .layout
+                    .interactive_moving_window()
+                    .map(|mapped| mapped.id().get());
+                let resolved = self.niri.layout.interactive_move_drop_transition();
+                self.start_minimize_animations(family, resolved);
+
+                let minimized = self.niri.layout.interactive_move_end_minimizing(window);
+                debug_assert!(minimized, "an eligible drop changed synchronously");
+                if minimized {
+                    self.niri.interactive_move_minimized_window = id;
+                    self.stop_casts_for_minimized_family(window);
+                    self.niri.layer_shell_on_demand_focus = None;
+                    return;
+                }
+            }
+        }
+
+        self.niri.layout.interactive_move_end(window);
     }
 
     /// Restores authoritative state first, then starts compositor-local

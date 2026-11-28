@@ -525,6 +525,31 @@ pub fn handle_msg(mut msg: Msg, json: bool) -> anyhow::Result<()> {
                     Event::KeyboardLayoutSwitched { idx } => {
                         println!("Keyboard layout switched: {idx}");
                     }
+                    Event::InteractiveMoveStarted {
+                        window,
+                        output,
+                        in_zone,
+                    } => {
+                        println!(
+                            "Window {window}: interactive move started on {output} \
+                             (in drop zone: {in_zone})"
+                        );
+                    }
+                    Event::InteractiveMoveChanged {
+                        window,
+                        output,
+                        in_zone,
+                    } => {
+                        println!(
+                            "Window {window}: interactive move now on {output} \
+                             (in drop zone: {in_zone})"
+                        );
+                    }
+                    Event::InteractiveMoveEnded { window, minimized } => {
+                        println!(
+                            "Window {window}: interactive move ended (minimized: {minimized})"
+                        );
+                    }
                     Event::OverviewOpenedOrClosed { is_open: opened } => {
                         println!("Overview toggled: {opened}");
                     }

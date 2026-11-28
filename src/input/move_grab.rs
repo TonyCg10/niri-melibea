@@ -99,7 +99,8 @@ impl MoveGrab {
 
                 layout.activate_window(&self.window);
             }
-            GestureState::Move => layout.interactive_move_end(&self.window),
+            // Ending the move may minimize the window, which needs more than the layout.
+            GestureState::Move => data.end_interactive_move(&self.window),
             GestureState::ViewOffset => {
                 layout.view_offset_gesture_end(Some(false));
             }

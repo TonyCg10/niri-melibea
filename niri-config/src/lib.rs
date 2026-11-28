@@ -32,6 +32,7 @@ pub mod animations;
 pub mod appearance;
 pub mod binds;
 pub mod debug;
+pub mod drop_zone;
 pub mod error;
 pub mod gestures;
 pub mod input;
@@ -48,6 +49,7 @@ pub use crate::animations::{Animation, Animations};
 pub use crate::appearance::*;
 pub use crate::binds::*;
 pub use crate::debug::Debug;
+pub use crate::drop_zone::{DropZoneAnchor, DropZoneCorner, MinimizeDropZone};
 pub use crate::error::{ConfigIncludeError, ConfigParseResult};
 pub use crate::gestures::Gestures;
 pub use crate::input::{Input, ModKey, ScrollMethod, TrackLayout, WarpMouseToFocusMode, Xkb};
@@ -86,6 +88,8 @@ pub struct Config {
     pub suspend: Suspend,
     pub binding_mode_indicator: BindingModeIndicator,
     pub magnifier: Magnifier,
+    /// Screen corner that minimizes a dropped window. `None`: the feature is off.
+    pub minimize_drop_zone: Option<MinimizeDropZone>,
     pub environment: Environment,
     pub xwayland_satellite: XwaylandSatellite,
     pub window_rules: Vec<WindowRule>,
@@ -248,6 +252,10 @@ where
                 "magnifier" => {
                     let part = MagnifierPart::decode_node(node, ctx)?;
                     config.borrow_mut().magnifier.merge_with(&part);
+                }
+                "minimize-drop-zone" => {
+                    let zone = MinimizeDropZone::decode_node(node, ctx)?;
+                    config.borrow_mut().minimize_drop_zone = Some(zone);
                 }
                 "binding-mode-indicator" => {
                     let part = BindingModeIndicatorPart::decode_node(node, ctx)?;
@@ -512,6 +520,7 @@ impl Config {
         Self::parse(path, &contents).map_config_res(|res| {
             let config = res.context("error parsing")?;
             debug!("loaded config from {path:?}");
+            config.warn_half_set_falloff();
             Ok(config)
         })
     }
@@ -553,6 +562,21 @@ impl Config {
             });
 
         ConfigParseResult { config, includes }
+    }
+
+    /// Warns about rules that set only one of `falloff-inner` and `falloff-outer`.
+    ///
+    /// Called once per config load. Rendering ignores the falloff in this case.
+    fn warn_half_set_falloff(&self) {
+        let layer = self.layer_rules.iter();
+        let layer = layer.flat_map(|r| [&r.background_effect, &r.popups.background_effect]);
+        let window = self.window_rules.iter();
+        let window = window.flat_map(|r| [&r.background_effect, &r.popups.background_effect]);
+        if layer.chain(window).any(|e| e.falloff_half_set()) {
+            warn!(
+                "background-effect: falloff-inner and falloff-outer must be set together; ignoring"
+            );
+        }
     }
 
     pub fn parse_mem(text: &str) -> Result<Self, ConfigIncludeError> {
@@ -708,6 +732,45 @@ mod tests {
             "suspend { blur-passes 0; }",
             "suspend { blur-passes 32; }",
             "suspend { blur-offset -1; }",
+        ] {
+            assert!(Config::parse_mem(text).is_err(), "accepted: {text}");
+        }
+    }
+
+    #[test]
+    fn minimize_drop_zone_block_parses() {
+        let config = Config::parse_mem(
+            "minimize-drop-zone {\n    corner \"bottom-left\"\n    radius 200\n    anchor x=65 y=-105 width=40 height=40\n}",
+        )
+        .unwrap();
+        let zone = config.minimize_drop_zone.unwrap();
+        assert_eq!(zone.corner, DropZoneCorner::BottomLeft);
+        assert_eq!(zone.radius, 200.);
+        assert_eq!(
+            zone.anchor,
+            DropZoneAnchor {
+                x: 65.,
+                y: -105.,
+                width: 40.,
+                height: 40.,
+            }
+        );
+    }
+
+    #[test]
+    fn an_absent_minimize_drop_zone_block_gives_none() {
+        let config = Config::parse_mem("").unwrap();
+        assert_eq!(config.minimize_drop_zone, None);
+    }
+
+    #[test]
+    fn invalid_minimize_drop_zone_values_are_errors() {
+        for text in [
+            "minimize-drop-zone { corner \"top-left\"; radius 200; anchor x=1 y=1 width=40 height=40; }",
+            "minimize-drop-zone { corner \"bottom-left\"; radius 0; anchor x=1 y=1 width=40 height=40; }",
+            "minimize-drop-zone { corner \"bottom-left\"; radius -1; anchor x=1 y=1 width=40 height=40; }",
+            "minimize-drop-zone { corner \"bottom-left\"; radius 200; anchor x=1 y=1 width=0 height=40; }",
+            "minimize-drop-zone { corner \"bottom-left\"; radius 200; anchor x=1 y=1 width=40 height=-5; }",
         ] {
             assert!(Config::parse_mem(text).is_err(), "accepted: {text}");
         }
@@ -936,6 +999,12 @@ mod tests {
                 }
             }
 
+            minimize-drop-zone {
+                corner "bottom-left"
+                radius 200
+                anchor x=65 y=-105 width=40 height=40
+            }
+
             environment {
                 QT_QPA_PLATFORM "wayland"
                 DISPLAY null
@@ -979,6 +1048,8 @@ mod tests {
                     xray false
                     passes 2
                     offset 5
+                    falloff-inner 94
+                    falloff-outer 156
                 }
             }
 
@@ -1833,6 +1904,18 @@ mod tests {
                     },
                 ),
             },
+            minimize_drop_zone: Some(
+                MinimizeDropZone {
+                    corner: BottomLeft,
+                    radius: 200.0,
+                    anchor: DropZoneAnchor {
+                        x: 65.0,
+                        y: -105.0,
+                        width: 40.0,
+                        height: 40.0,
+                    },
+                },
+            ),
             environment: Environment(
                 [
                     EnvironmentVariable {
@@ -2038,6 +2121,8 @@ mod tests {
                         window_shadows: None,
                         specular_top: None,
                         specular_bottom: None,
+                        falloff_inner: None,
+                        falloff_outer: None,
                     },
                     popups: PopupsRule {
                         opacity: None,
@@ -2052,6 +2137,8 @@ mod tests {
                             window_shadows: None,
                             specular_top: None,
                             specular_bottom: None,
+                            falloff_inner: None,
+                            falloff_outer: None,
                         },
                     },
                 },
@@ -2109,6 +2196,16 @@ mod tests {
                         window_shadows: None,
                         specular_top: None,
                         specular_bottom: None,
+                        falloff_inner: Some(
+                            FloatOrInt(
+                                94.0,
+                            ),
+                        ),
+                        falloff_outer: Some(
+                            FloatOrInt(
+                                156.0,
+                            ),
+                        ),
                     },
                     popups: PopupsRule {
                         opacity: None,
@@ -2123,6 +2220,8 @@ mod tests {
                             window_shadows: None,
                             specular_top: None,
                             specular_bottom: None,
+                            falloff_inner: None,
+                            falloff_outer: None,
                         },
                     },
                 },

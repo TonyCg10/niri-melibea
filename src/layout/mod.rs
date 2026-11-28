@@ -77,6 +77,7 @@ use crate::utils::{
 use crate::window::ResolvedWindowRules;
 
 pub mod closing_window;
+pub mod drop_zone;
 pub mod floating;
 pub mod focus_ring;
 pub mod insert_hint_element;
@@ -86,6 +87,7 @@ pub mod scrolling;
 pub mod shadow;
 pub mod tab_indicator;
 pub mod tile;
+pub mod travel;
 pub mod window_transition;
 pub mod workspace;
 
@@ -97,9 +99,6 @@ pub const RESIZE_ANIMATION_THRESHOLD: f64 = 10.;
 
 /// Pointer needs to move this far to pull a window from the layout.
 const INTERACTIVE_MOVE_START_THRESHOLD: f64 = 256. * 256.;
-
-/// Opacity of interactively moved tiles targeting the scrolling layout.
-const INTERACTIVE_MOVE_ALPHA: f64 = 0.75;
 
 /// Amount of touchpad movement to toggle the overview.
 const OVERVIEW_GESTURE_MOVEMENT: f64 = 300.;
@@ -407,6 +406,8 @@ pub struct Options {
     pub overview: niri_config::Overview,
     pub blur: niri_config::Blur,
     pub suspend: niri_config::Suspend,
+    /// Corner where releasing an interactive move minimizes the window; `None` turns it off.
+    pub minimize_drop_zone: Option<niri_config::MinimizeDropZone>,
     // Debug flags.
     pub disable_resize_throttling: bool,
     pub disable_transactions: bool,
@@ -459,6 +460,27 @@ struct InteractiveMoveData<W: LayoutElement> {
     /// config overrides for the workspace where the move originated from. As soon as the window
     /// moves over some different workspace though, this override will reset.
     pub(self) workspace_config: Option<(WorkspaceId, niri_config::LayoutPart)>,
+    /// Where the window was picked up from.
+    ///
+    /// A move that ends by minimizing the window restores it here rather than where it was
+    /// dropped.
+    pub(self) origin: MoveOrigin<W::Id>,
+    /// Whether the overview was open when the move entered `Moving`.
+    pub(self) began_in_overview: bool,
+}
+
+/// The place an interactively moved tile left when it was picked up.
+#[derive(Debug)]
+struct MoveOrigin<Id> {
+    /// Output that owned the workspace then.
+    output_name: Option<String>,
+    /// Workspace the tile was in.
+    workspace_id: WorkspaceId,
+    /// Relational position in that workspace; `None` when it could not be captured.
+    restore_anchor: Option<RestoreAnchor<Id>>,
+    /// Whether the tile was floating. The move's own `is_floating` is where the tile would land
+    /// and can flip before the release, so it does not say this.
+    is_floating: bool,
 }
 
 #[derive(Debug)]
@@ -531,6 +553,14 @@ struct MinimizedTile<W: LayoutElement> {
     restore_anchor: RestoreAnchor<W::Id>,
 }
 
+/// Where a tile leaving the visible layout returns to on restore.
+#[derive(Debug)]
+struct RestorePlacement<Id> {
+    output_name: Option<String>,
+    workspace_id: WorkspaceId,
+    restore_anchor: RestoreAnchor<Id>,
+}
+
 /// Relational position of a tile before it leaves the visible layout.
 ///
 /// Neighbor lists are ordered nearest-first. They make restoration stable when
@@ -550,6 +580,101 @@ enum RestoreAnchor<Id> {
         above: Vec<Id>,
         below: Vec<Id>,
     },
+}
+
+impl<Id: PartialEq + Clone> RestoreAnchor<Id> {
+    /// Adds `neighbor` to the neighbors of `own`, whose anchor this is.
+    ///
+    /// For an anchor captured while `neighbor` was out of the workspace. `neighbor_anchor` is the
+    /// one `neighbor` left with, when `own` was already there: if it lists `own`, this anchor
+    /// gains `neighbor` on the opposite side at the same distance. Without it, a family whose
+    /// members left at different times could come back in another order.
+    fn remember_neighbor(&mut self, own: &Id, neighbor: &Id, neighbor_anchor: &Self) {
+        let insert = |list: &mut Vec<Id>, distance: usize| {
+            list.insert(distance.min(list.len()), neighbor.clone());
+        };
+        let distance = |list: &[Id]| list.iter().position(|id| id == own);
+
+        match (self, neighbor_anchor) {
+            (
+                Self::Tiled {
+                    same_column_above,
+                    same_column_below,
+                    columns_left,
+                    columns_right,
+                    ..
+                },
+                Self::Tiled {
+                    same_column_above: neighbor_above,
+                    same_column_below: neighbor_below,
+                    columns_left: neighbor_left,
+                    columns_right: neighbor_right,
+                    ..
+                },
+            ) => {
+                // The column `neighbor` was in may still be there, held by its other tiles.
+                let insert_column = |columns: &mut Vec<Vec<Id>>, distance: usize| {
+                    let column_of_neighbor = columns.iter_mut().find(|column| {
+                        column
+                            .iter()
+                            .any(|id| neighbor_above.contains(id) || neighbor_below.contains(id))
+                    });
+                    match column_of_neighbor {
+                        Some(column) => column.push(neighbor.clone()),
+                        None => columns.insert(distance.min(columns.len()), vec![neighbor.clone()]),
+                    }
+                };
+                let column_distance =
+                    |columns: &[Vec<Id>]| columns.iter().position(|column| column.contains(own));
+
+                if let Some(d) = distance(neighbor_above) {
+                    insert(same_column_below, d);
+                } else if let Some(d) = distance(neighbor_below) {
+                    insert(same_column_above, d);
+                } else if let Some(d) = column_distance(neighbor_left) {
+                    insert_column(columns_right, d);
+                } else if let Some(d) = column_distance(neighbor_right) {
+                    insert_column(columns_left, d);
+                }
+            }
+            (
+                Self::Floating { above, below, .. },
+                Self::Floating {
+                    above: neighbor_above,
+                    below: neighbor_below,
+                    ..
+                },
+            ) => {
+                if let Some(d) = distance(neighbor_above) {
+                    insert(below, d);
+                } else if let Some(d) = distance(neighbor_below) {
+                    insert(above, d);
+                }
+            }
+            // Different layers share no order.
+            _ => (),
+        }
+    }
+
+    /// An anchor that remembers no neighbor: the tile comes back as the last column, or on top
+    /// of the floating stack.
+    fn without_neighbors(is_floating: bool) -> Self {
+        if is_floating {
+            Self::Floating {
+                stack_idx: 0,
+                above: Vec::new(),
+                below: Vec::new(),
+            }
+        } else {
+            Self::Tiled {
+                column_idx: usize::MAX,
+                same_column_above: Vec::new(),
+                same_column_below: Vec::new(),
+                columns_left: Vec::new(),
+                columns_right: Vec::new(),
+            }
+        }
+    }
 }
 
 /// Whether to activate a newly added window.
@@ -714,6 +839,7 @@ impl Options {
             overview: config.overview,
             blur: config.blur,
             suspend: config.suspend,
+            minimize_drop_zone: config.minimize_drop_zone,
             disable_resize_throttling: config.debug.disable_resize_throttling,
             disable_transactions: config.debug.disable_transactions,
             deactivate_unfocused_windows: config.debug.deactivate_unfocused_windows,
@@ -1213,11 +1339,12 @@ impl<W: LayoutElement> Layout<W> {
                 }
                 InteractiveMoveState::Moving(move_) => {
                     if move_.tile.window().id() == window {
-                        let Some(InteractiveMoveState::Moving(move_)) =
+                        let Some(InteractiveMoveState::Moving(mut move_)) =
                             self.interactive_move.take()
                         else {
                             unreachable!()
                         };
+                        move_.tile.set_pull_alpha(1.);
 
                         for mon in self.monitors_mut() {
                             mon.dnd_scroll_gesture_end();
@@ -1322,6 +1449,13 @@ impl<W: LayoutElement> Layout<W> {
             return None;
         }
 
+        self.visible_family(window)
+    }
+
+    /// The transient family of a visible window, root first, and its root.
+    ///
+    /// This is the one family rule of minimization. A window being moved counts as visible.
+    fn visible_family(&self, window: &W::Id) -> Option<(Vec<W::Id>, W::Id)> {
         let relations = self.visible_parent_relations();
         let mut group_leader = relations
             .iter()
@@ -1491,42 +1625,61 @@ impl<W: LayoutElement> Layout<W> {
     }
 
     fn hold_visible_family(&mut self, family: Vec<W::Id>, group_leader: W::Id) -> bool {
-        let placements = family
-            .iter()
-            .map(|window| {
-                self.workspaces()
-                    .find_map(|(monitor, _, workspace)| {
-                        workspace
-                            .capture_restore_anchor(window)
-                            .map(|restore_anchor| {
-                                (
-                                    monitor.map(|monitor| monitor.output_name().clone()),
-                                    workspace.id(),
-                                    restore_anchor,
-                                )
-                            })
-                    })
-                    .map(|placement| (window.clone(), placement))
-            })
-            .collect::<Option<Vec<_>>>();
-        let Some(placements) = placements else {
+        let Some(placements) = self.workspace_placements(&family) else {
             return false;
         };
 
-        for (window, (output_name, workspace_id, restore_anchor)) in placements {
-            let mut removed = self
-                .remove_window(&window, Transaction::new())
-                .expect("visible transient family member disappeared during minimization");
-            removed.tile.stop_move_animations();
-            self.minimized.push(MinimizedTile {
-                removed,
-                group_leader: group_leader.clone(),
-                output_name,
-                workspace_id,
-                restore_anchor,
-            });
+        for (window, placement) in family.into_iter().zip(placements) {
+            self.hold_workspace_tile(&window, group_leader.clone(), placement);
         }
         true
+    }
+
+    /// Where each of `windows` sits in its workspace, or `None` if one is in no workspace.
+    fn workspace_placements(&self, windows: &[W::Id]) -> Option<Vec<RestorePlacement<W::Id>>> {
+        windows
+            .iter()
+            .map(|window| {
+                self.workspaces().find_map(|(monitor, _, workspace)| {
+                    workspace
+                        .capture_restore_anchor(window)
+                        .map(|restore_anchor| RestorePlacement {
+                            output_name: monitor.map(|monitor| monitor.output_name().clone()),
+                            workspace_id: workspace.id(),
+                            restore_anchor,
+                        })
+                })
+            })
+            .collect()
+    }
+
+    /// Takes `window` out of its workspace and holds it minimized.
+    fn hold_workspace_tile(
+        &mut self,
+        window: &W::Id,
+        group_leader: W::Id,
+        placement: RestorePlacement<W::Id>,
+    ) {
+        let removed = self
+            .remove_window(window, Transaction::new())
+            .expect("visible transient family member disappeared during minimization");
+        self.hold_removed_tile(removed, group_leader, placement);
+    }
+
+    fn hold_removed_tile(
+        &mut self,
+        mut removed: RemovedTile<W>,
+        group_leader: W::Id,
+        placement: RestorePlacement<W::Id>,
+    ) {
+        removed.tile.stop_move_animations();
+        self.minimized.push(MinimizedTile {
+            removed,
+            group_leader,
+            output_name: placement.output_name,
+            workspace_id: placement.workspace_id,
+            restore_anchor: placement.restore_anchor,
+        });
     }
 
     /// Restores one minimized transient family. The root is restored first and
@@ -2764,8 +2917,8 @@ impl<W: LayoutElement> Layout<W> {
     ) -> Option<(&W, HitType)> {
         if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
             if move_.output == *output {
+                let zoom = self.interactive_move_zoom();
                 if self.overview_progress.is_some() {
-                    let zoom = self.overview_zoom();
                     let tile_pos = move_.tile_render_location(zoom);
                     let pos_within_tile = (pos_within_output - tile_pos).downscale(zoom);
                     // During the overview animation, we cannot do input hits because we cannot
@@ -2773,6 +2926,14 @@ impl<W: LayoutElement> Layout<W> {
                     let (win, hit) =
                         HitType::hit_tile(&move_.tile, Point::from((0., 0.)), pos_within_tile)?;
                     Some((win, hit.to_activate()))
+                } else if zoom != 1. {
+                    // Shrunk by the drop zone's pull. Like the scale rule in Tile::hit(), move
+                    // the buffer's origin so that the point minus it falls where the hit is.
+                    let tile_pos = move_.tile_render_location(zoom);
+                    let pos_within_tile = (pos_within_output - tile_pos).downscale(zoom);
+                    let (win, hit) =
+                        HitType::hit_tile(&move_.tile, Point::from((0., 0.)), pos_within_tile)?;
+                    Some((win, hit.offset_win_pos(pos_within_output - pos_within_tile)))
                 } else {
                     let tile_pos = move_.tile_render_location(1.);
                     HitType::hit_tile(&move_.tile, tile_pos, pos_within_output)
@@ -2830,6 +2991,14 @@ impl<W: LayoutElement> Layout<W> {
         compute_overview_zoom(&self.options, progress)
     }
 
+    /// The zoom the moved tile is drawn at: the overview's, times the drop zone's pull scale.
+    ///
+    /// `tile_render_location()` keeps the grabbed point under the pointer for any zoom, so this
+    /// is all it takes to shrink the tile about the pointer.
+    fn interactive_move_zoom(&self) -> f64 {
+        self.overview_zoom() * drop_zone::pull_scale(self.interactive_move_pull())
+    }
+
     #[cfg(test)]
     fn verify_invariants(&self) {
         use std::collections::HashSet;
@@ -2869,6 +3038,15 @@ impl<W: LayoutElement> Layout<W> {
                          base options adjusted for output scale"
                     );
 
+                    if let Some(anchor) = &move_.origin.restore_anchor {
+                        assert_eq!(
+                            matches!(anchor, RestoreAnchor::Floating { .. }),
+                            move_.origin.is_floating,
+                            "interactive move origin anchor must be in the layer \
+                             the tile was picked up from"
+                        );
+                    }
+
                     let tile_pos = move_.tile_render_location(zoom);
                     let rounded_pos = tile_pos.to_physical_precise_round(scale).to_logical(scale);
 
@@ -2876,32 +3054,20 @@ impl<W: LayoutElement> Layout<W> {
                     assert_abs_diff_eq!(tile_pos.x, rounded_pos.x, epsilon = 1e-5);
                     assert_abs_diff_eq!(tile_pos.y, rounded_pos.y, epsilon = 1e-5);
 
+                    // Moved tiles never ghost, floating or not: an alpha animation on one is a
+                    // fade carried from before the move, such as growing back from a release in
+                    // the drop zone's pull, and it is on its way to opaque.
                     if let Some(alpha) = &move_.tile.alpha_animation {
-                        if move_.is_floating {
-                            assert_eq!(
-                                alpha.anim.to(),
-                                1.,
-                                "interactively moved floating tile can animate alpha only to 1"
-                            );
+                        assert_eq!(
+                            alpha.anim.to(),
+                            1.,
+                            "interactively moved tile can animate alpha only to 1"
+                        );
 
-                            assert!(
-                                !alpha.hold_after_done,
-                                "interactively moved floating tile \
-                                 cannot have held alpha animation"
-                            );
-                        } else {
-                            assert_ne!(
-                                alpha.anim.to(),
-                                1.,
-                                "interactively moved scrolling tile must animate alpha to not 1"
-                            );
-
-                            assert!(
-                                alpha.hold_after_done,
-                                "interactively moved scrolling tile \
-                                 must have held alpha animation"
-                            );
-                        }
+                        assert!(
+                            !alpha.hold_after_done,
+                            "interactively moved tile cannot have held alpha animation"
+                        );
                     }
                 }
             }
@@ -2909,6 +3075,19 @@ impl<W: LayoutElement> Layout<W> {
 
         let mut seen_workspace_id = HashSet::new();
         let mut seen_workspace_name = Vec::<String>::new();
+
+        let resting_tiles = self.workspaces().flat_map(|(_, _, ws)| ws.tiles()).chain(
+            self.minimized
+                .iter()
+                .map(|minimized| &minimized.removed.tile),
+        );
+        for tile in resting_tiles {
+            assert_eq!(
+                tile.pull_alpha(),
+                1.,
+                "only the moved tile can have the drop zone's pull alpha"
+            );
+        }
 
         for (idx, minimized) in self.minimized.iter().enumerate() {
             let tile = &minimized.removed.tile;
@@ -3072,10 +3251,19 @@ impl<W: LayoutElement> Layout<W> {
     pub fn advance_animations(&mut self) {
         let _span = tracy_client::span!("Layout::advance_animations");
 
+        // The drop zone overlaps the trigger strips of the edge gestures, and a view that scrolls
+        // or a workspace that switches under the hand would spoil the drop.
+        let in_drop_zone = self.interactive_move_in_drop_zone();
+
         let mut dnd_scroll = None;
         let mut is_dnd = false;
         if let Some(dnd) = &self.dnd {
-            dnd_scroll = Some((dnd.output.clone(), dnd.pointer_pos_within_output, true));
+            dnd_scroll = Some((
+                dnd.output.clone(),
+                dnd.pointer_pos_within_output,
+                true,
+                false,
+            ));
             is_dnd = true;
         }
 
@@ -3087,6 +3275,7 @@ impl<W: LayoutElement> Layout<W> {
                     move_.output.clone(),
                     move_.pointer_pos_within_output,
                     !move_.is_floating,
+                    in_drop_zone,
                 ));
             }
         }
@@ -3094,12 +3283,15 @@ impl<W: LayoutElement> Layout<W> {
         let is_overview_open = self.overview_open;
 
         // Scroll the view if needed.
-        if let Some((output, pos_within_output, is_scrolling)) = dnd_scroll {
+        if let Some((output, pos_within_output, is_scrolling, quiet)) = dnd_scroll {
             if let Some(mon) = self.monitor_for_output_mut(&output) {
                 let mut scrolled = false;
 
                 let zoom = mon.overview_zoom();
-                scrolled |= mon.dnd_scroll_gesture_scroll(pos_within_output, 1. / zoom);
+                // A zero speed reads as a pointer outside the trigger strips: the gestures stay
+                // ready, a countdown in progress is cancelled and none starts.
+                let speed = if quiet { 0. } else { 1. / zoom };
+                scrolled |= mon.dnd_scroll_gesture_scroll(pos_within_output, speed);
 
                 if is_scrolling {
                     if let Some((ws, geo)) = mon.workspace_under(pos_within_output) {
@@ -3112,8 +3304,7 @@ impl<W: LayoutElement> Layout<W> {
                         // As far as the DnD scroll gesture is concerned, the workspace spans across
                         // the whole monitor horizontally.
                         let ws_pos = Point::from((0., geo.loc.y));
-                        scrolled |=
-                            ws.dnd_scroll_gesture_scroll(pos_within_output - ws_pos, 1. / zoom);
+                        scrolled |= ws.dnd_scroll_gesture_scroll(pos_within_output - ws_pos, speed);
                     }
                 }
 
@@ -3260,8 +3451,14 @@ impl<W: LayoutElement> Layout<W> {
 
         self.update_render_elements_time = self.clock.now();
 
-        let zoom = self.overview_zoom();
+        let zoom = self.interactive_move_zoom();
+        let pull_alpha = drop_zone::pull_alpha(self.interactive_move_pull());
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
+            // Set every frame from live state, so that anything that turns the pull off, such
+            // as the overview opening or the zone leaving the config, restores the opacity next
+            // frame.
+            move_.tile.set_pull_alpha(pull_alpha);
+
             if output.is_none_or(|output| move_.output == *output) {
                 let pos_within_output = move_.tile_render_location(zoom);
 
@@ -3640,20 +3837,21 @@ impl<W: LayoutElement> Layout<W> {
 
                     win.request_size_once(size, true);
 
-                    // Animate the tile back to opaque.
-                    move_.tile.animate_alpha(
-                        INTERACTIVE_MOVE_ALPHA,
-                        1.,
-                        self.options.animations.window_movement.0,
-                    );
+                    // A moved tile is opaque, so there is nothing to fade in, but one still
+                    // fading from before the move carries on to opaque from where it is.
+                    if move_.tile.alpha_animation.is_some() {
+                        move_
+                            .tile
+                            .animate_alpha(1., 1., self.options.animations.window_movement.0);
+                    }
 
                     // Unlock the view on the workspaces.
                     for ws in self.workspaces_mut() {
                         ws.dnd_scroll_gesture_end();
                     }
                 }
-                // Toggling back to tiled stays opaque, matching the pick-up path: tiled
-                // windows never ghost to `INTERACTIVE_MOVE_ALPHA`.
+                // Toggling back to tiled stays opaque, matching the pick-up path: moved windows
+                // never ghost.
 
                 return;
             }
@@ -4470,6 +4668,20 @@ impl<W: LayoutElement> Layout<W> {
                 ws.set_fullscreen(window, false);
                 ws.set_maximized(window, false);
 
+                // Remember where the tile is picked up from, now that unfullscreening has put it
+                // in its real layer and before it leaves the workspace.
+                let (origin_output_name, origin_workspace_id, origin_anchor) = self
+                    .workspaces()
+                    .find(|(_, _, ws)| ws.has_window(window))
+                    .map(|(mon, _, ws)| {
+                        (
+                            mon.map(|mon| mon.output_name().clone()),
+                            ws.id(),
+                            ws.capture_restore_anchor(window),
+                        )
+                    })
+                    .unwrap();
+
                 let RemovedTile {
                     mut tile,
                     width,
@@ -4501,9 +4713,9 @@ impl<W: LayoutElement> Layout<W> {
                     }
                 }
                 // A tiled/column window being picked up stays fully opaque rather than
-                // ghosting to `INTERACTIVE_MOVE_ALPHA`. Floating windows above are unaffected.
+                // ghosting. Floating windows above are unaffected.
 
-                let mut data = InteractiveMoveData {
+                let data = InteractiveMoveData {
                     tile,
                     output,
                     pointer_pos_within_output,
@@ -4513,15 +4725,30 @@ impl<W: LayoutElement> Layout<W> {
                     pointer_ratio_within_window,
                     output_config,
                     workspace_config,
+                    began_in_overview: self.overview_open,
+                    origin: MoveOrigin {
+                        output_name: origin_output_name,
+                        workspace_id: origin_workspace_id,
+                        restore_anchor: origin_anchor,
+                        is_floating,
+                    },
                 };
 
+                self.interactive_move = Some(InteractiveMoveState::Moving(data));
+
                 if let Some((tile_pos, zoom)) = tile_pos {
+                    // The tile may come out already in the pull's reach; start from where the
+                    // workspace drew it at the zoom it is now drawn at.
+                    let zoom = zoom * drop_zone::pull_scale(self.interactive_move_pull());
+                    let data = self
+                        .interactive_move
+                        .as_mut()
+                        .and_then(|move_| move_.moving_mut())
+                        .unwrap();
                     let new_tile_pos = data.tile_render_location(zoom);
                     data.tile
                         .animate_move_from((tile_pos - new_tile_pos).downscale(zoom));
                 }
-
-                self.interactive_move = Some(InteractiveMoveState::Moving(data));
             }
             InteractiveMoveState::Moving(mut move_) => {
                 if window != move_.tile.window().id() {
@@ -4632,9 +4859,16 @@ impl<W: LayoutElement> Layout<W> {
             return;
         }
 
+        // Read before the move is taken: the pull is computed from it.
+        let pull = self.interactive_move_pull();
+        let pull_scale = drop_zone::pull_scale(pull);
+        let pull_alpha = drop_zone::pull_alpha(pull);
+
         let Some(InteractiveMoveState::Moving(mut move_)) = self.interactive_move.take() else {
             unreachable!()
         };
+        // Grown back below, once the tile is in place; until then it is drawn with no pull.
+        move_.tile.set_pull_alpha(1.);
 
         for mon in self.monitors_mut() {
             mon.dnd_scroll_gesture_end();
@@ -4646,12 +4880,13 @@ impl<W: LayoutElement> Layout<W> {
                 ws.dnd_scroll_gesture_end();
             }
 
-            // Also animate the tile back to opaque.
-            move_.tile.animate_alpha(
-                INTERACTIVE_MOVE_ALPHA,
-                1.,
-                self.options.animations.window_movement.0,
-            );
+            // The tile was opaque while moving, so it has nothing to fade back from; a fade it
+            // carried from before the move goes on to opaque from where it is.
+            if move_.tile.alpha_animation.is_some() {
+                move_
+                    .tile
+                    .animate_alpha(1., 1., self.options.animations.window_movement.0);
+            }
         }
 
         // Dragging in the overview shouldn't switch the workspace and so on.
@@ -4717,7 +4952,8 @@ impl<W: LayoutElement> Layout<W> {
                     };
 
                 let win_id = move_.tile.window().id().clone();
-                let tile_render_loc = move_.tile_render_location(zoom);
+                // Where the tile is drawn now, shrunk by the pull.
+                let tile_render_loc = move_.tile_render_location(zoom * pull_scale);
 
                 let ws_idx = match insert_ws {
                     InsertWorkspace::Existing(ws_id) => mon
@@ -4766,6 +5002,8 @@ impl<W: LayoutElement> Layout<W> {
                         );
                     }
                     InsertPosition::Floating => {
+                        // At full size, so the grabbed point is under the pointer once the tile
+                        // has grown back from the pull.
                         let tile_render_loc = move_.tile_render_location(zoom);
 
                         let mut tile = move_.tile;
@@ -4823,8 +5061,17 @@ impl<W: LayoutElement> Layout<W> {
                     })
                     .unwrap();
                 let new_tile_render_loc = ws_geo.loc + tile_offset.upscale(zoom);
+                let mut from = (tile_render_loc - new_tile_render_loc).downscale(zoom);
 
-                tile.animate_move_from((tile_render_loc - new_tile_render_loc).downscale(zoom));
+                if pull > 0. {
+                    tile.animate_pull_release(pull_scale, pull_alpha);
+                    // The tile now shrinks about its centre, not its origin: start it where its
+                    // shrunk drawing is.
+                    let centre = tile.animated_tile_size().downscale(2.).to_point();
+                    from -= centre.upscale(1. - pull_scale);
+                }
+
+                tile.animate_move_from(from);
             }
             MonitorSet::NoOutputs { workspaces, .. } => {
                 if workspaces.is_empty() {
@@ -4846,6 +5093,235 @@ impl<W: LayoutElement> Layout<W> {
                 );
             }
         }
+    }
+
+    /// Ends a move in `Moving` state by minimizing the moved window instead of inserting it.
+    ///
+    /// Returns `false`, changing nothing, when there is no such move for `window`; a move still
+    /// below the drag threshold is not one. The moved tile goes straight to the minimized set
+    /// without passing through a workspace, and the rest of its visible transient family goes
+    /// with it, as [`Self::minimize_window`] would take it. The restore anchor of the moved
+    /// window is the place it was picked up from, not where it is now.
+    pub fn interactive_move_end_minimizing(&mut self, window: &W::Id) -> bool {
+        let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move else {
+            return false;
+        };
+        if move_.tile.window().id() != window {
+            return false;
+        }
+
+        // Settle everything that can refuse before taking the move, so a refusal changes nothing.
+        let Some((family, group_leader)) = self.visible_family(window) else {
+            return false;
+        };
+        let others = family
+            .iter()
+            .filter(|member| *member != window)
+            .cloned()
+            .collect::<Vec<_>>();
+        let Some(mut placements) = self.workspace_placements(&others) else {
+            return false;
+        };
+
+        let Some(InteractiveMoveState::Moving(mut move_)) = self.interactive_move.take() else {
+            unreachable!()
+        };
+        let origin = move_.origin;
+
+        // The others were captured without the moved window among their neighbors. Put it back
+        // where its own anchor saw them, so the family restores in the order it had.
+        if let Some(origin_anchor) = &origin.restore_anchor {
+            for (member, placement) in others.iter().zip(&mut placements) {
+                if placement.workspace_id == origin.workspace_id {
+                    placement
+                        .restore_anchor
+                        .remember_neighbor(member, window, origin_anchor);
+                }
+            }
+        }
+        let mut placements = placements.into_iter();
+
+        // The same unlocking as in interactive_move_end().
+        for mon in self.monitors_mut() {
+            mon.dnd_scroll_gesture_end();
+        }
+        if !move_.is_floating {
+            for ws in self.workspaces_mut() {
+                ws.dnd_scroll_gesture_end();
+            }
+        }
+
+        // A tile held with a ghosting alpha would come back translucent, and so would one with
+        // the pull's.
+        move_.tile.ensure_alpha_animates_to_1();
+        move_.tile.set_pull_alpha(1.);
+        move_.tile.window().output_leave(&move_.output);
+
+        let mut moved = Some((
+            RemovedTile {
+                tile: move_.tile,
+                width: move_.width,
+                is_full_width: move_.is_full_width,
+                is_floating: origin.is_floating,
+            },
+            RestorePlacement {
+                output_name: origin.output_name,
+                workspace_id: origin.workspace_id,
+                restore_anchor: origin
+                    .restore_anchor
+                    .unwrap_or_else(|| RestoreAnchor::without_neighbors(origin.is_floating)),
+            },
+        ));
+
+        // Hold the family in its own order: restoring relies on it.
+        for member in family {
+            if &member == window {
+                let (removed, placement) = moved.take().expect("a family lists a window once");
+                self.hold_removed_tile(removed, group_leader.clone(), placement);
+            } else {
+                let placement = placements.next().expect("one placement per other member");
+                self.hold_workspace_tile(&member, group_leader.clone(), placement);
+            }
+        }
+
+        true
+    }
+
+    /// The output under the pointer of a move in `Moving` state, and the pointer position on it.
+    ///
+    /// Both are what the last [`Self::interactive_move_update`] gave. The position is in logical
+    /// coordinates relative to the top-left corner of that output, and the overview zoom does not
+    /// scale it. The output can have been disconnected since.
+    pub fn interactive_move_pointer(&self) -> Option<(&Output, Point<f64, Logical>)> {
+        let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move else {
+            return None;
+        };
+
+        Some((&move_.output, move_.pointer_pos_within_output))
+    }
+
+    /// The window of a move in `Moving` state.
+    pub fn interactive_moving_window(&self) -> Option<&W> {
+        let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move else {
+            return None;
+        };
+
+        Some(move_.tile.window())
+    }
+
+    /// True if a move in `Moving` state began while the overview was open.
+    pub fn interactive_move_began_in_overview(&self) -> bool {
+        let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move else {
+            return false;
+        };
+
+        move_.began_in_overview
+    }
+
+    /// True while a move in `Moving` state has its pointer inside the configured drop zone of the
+    /// output under it and the overview is closed. Always false for a move that began with the
+    /// overview open.
+    ///
+    /// Computed from live state, so opening the overview, reloading the config without the zone
+    /// or losing the output turns it off at once, without waiting for a pointer motion.
+    pub fn interactive_move_in_drop_zone(&self) -> bool {
+        let Some(zone) = &self.options.minimize_drop_zone else {
+            return false;
+        };
+        // A move that began in the overview is not reported, so it must not drop either, even
+        // once the overview has closed.
+        if self.overview_open || self.interactive_move_began_in_overview() {
+            return false;
+        }
+        let Some((output, pos)) = self.interactive_move_pointer() else {
+            return false;
+        };
+        let Some(mon) = self.monitor_for_output(output) else {
+            return false;
+        };
+
+        drop_zone::contains(zone, mon.view_size(), pos)
+    }
+
+    /// The pull of the drop zone on the moved tile right now, from 0 to 1.
+    ///
+    /// 0 whenever a release would not minimize: no move in `Moving` state, no zone, the overview
+    /// open, or a move that began in the overview. Unlike [`Self::interactive_move_in_drop_zone`]
+    /// it is not gated on the pointer being inside the zone, since it reaches just beyond it.
+    /// Computed from live state, like that method.
+    pub fn interactive_move_pull(&self) -> f64 {
+        let Some(zone) = &self.options.minimize_drop_zone else {
+            return 0.;
+        };
+        if self.overview_open || self.interactive_move_began_in_overview() {
+            return 0.;
+        }
+        let Some((output, pos)) = self.interactive_move_pointer() else {
+            return 0.;
+        };
+        let Some(mon) = self.monitor_for_output(output) else {
+            return 0.;
+        };
+
+        drop_zone::pull(zone, mon.view_size(), pos)
+    }
+
+    /// Windows that would leave the visible layout if the move of `window` ended by minimizing.
+    ///
+    /// The same family as [`Self::minimization_family`], which refuses while a move exists. Empty
+    /// unless `window` is the window of a move in `Moving` state.
+    pub fn interactive_move_minimization_family(&self, window: &W::Id) -> Vec<W::Id> {
+        let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move else {
+            return Vec::new();
+        };
+        if move_.tile.window().id() != window {
+            return Vec::new();
+        }
+
+        self.visible_family(window)
+            .map(|(family, _)| family)
+            .unwrap_or_default()
+    }
+
+    /// How the window of a move dropped in the zone travels while it minimizes.
+    ///
+    /// Toward the zone's anchor on the output under the pointer, in the space of the workspace
+    /// under the pointer, which is where the close animation of the moved tile is drawn. An
+    /// anchor that misses the output gives [`ResolvedTransition::Generic`], as does a move that
+    /// has no zone to drop in.
+    pub fn interactive_move_drop_transition(&self) -> ResolvedTransition {
+        let Some(zone) = &self.options.minimize_drop_zone else {
+            return ResolvedTransition::Generic;
+        };
+        let Some((output, pos)) = self.interactive_move_pointer() else {
+            return ResolvedTransition::Generic;
+        };
+        let Some(mon) = self.monitor_for_output(output) else {
+            return ResolvedTransition::Generic;
+        };
+        let Some((_, workspace_geo)) = mon.workspace_under(pos) else {
+            return ResolvedTransition::Generic;
+        };
+
+        // Resolve it like a shell-supplied anchor, so the same rules decide whether it is usable.
+        let rect = drop_zone::anchor(zone, mon.view_size());
+        let transition = WindowTransition::Anchored {
+            anchor: niri_ipc::BubbleAnchor {
+                output: mon.output_name().clone(),
+                x: rect.loc.x,
+                y: rect.loc.y,
+                width: rect.size.w,
+                height: rect.size.h,
+            },
+        };
+        window_transition::resolve(
+            Some(&transition),
+            window_transition::OutputContext {
+                window_output: mon.output_name(),
+                output_size: mon.view_size(),
+                workspace_geo,
+            },
+        )
     }
 
     pub fn interactive_move_is_moving_above_output(&self, output: &Output) -> bool {
@@ -5175,22 +5651,25 @@ impl<W: LayoutElement> Layout<W> {
         let _span = tracy_client::span!("Layout::store_unmap_snapshot");
 
         let zoom = self.overview_zoom();
+        // The moved tile is drawn at the drop zone's pull scale too. Read it before the move is
+        // borrowed.
+        let move_zoom = self.interactive_move_zoom();
 
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if move_.tile.window().id() == window {
-                let pos_within_output = move_.tile_render_location(zoom);
+                let pos_within_output = move_.tile_render_location(move_zoom);
 
                 // Computation matches update_render_elements().
                 let view_rect =
                     Rectangle::new(pos_within_output.upscale(-1.), output_size(&move_.output))
-                        .downscale(zoom);
+                        .downscale(move_zoom);
                 move_.tile.update_render_elements(false, view_rect);
 
                 move_.tile.store_unmap_snapshot_if_empty(
                     renderer,
                     xray,
                     xray_has_blocked_out_layers,
-                    XrayPos::new(pos_within_output, zoom),
+                    XrayPos::new(pos_within_output, move_zoom),
                 );
                 return;
             }
@@ -5269,15 +5748,30 @@ impl<W: LayoutElement> Layout<W> {
     ) {
         let _span = tracy_client::span!("Layout::start_close_animation_for_window");
 
-        let zoom = self.overview_zoom();
+        // The moved tile is drawn shrunk by the drop zone's pull: the picture starts at that
+        // size, where it is drawn. Its opacity is already in the snapshot, which `Tile::render`
+        // draws with the pull's alpha. Read both before the move is borrowed.
+        //
+        // An ordinary close keeps its picture where and how it always was.
+        let (move_zoom, pull_scale) = if travel_to.is_some() {
+            (
+                self.interactive_move_zoom(),
+                drop_zone::pull_scale(self.interactive_move_pull()),
+            )
+        } else {
+            (self.overview_zoom(), 1.)
+        };
 
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if move_.tile.window().id() == window {
                 let Some(snapshot) = move_.tile.take_unmap_snapshot() else {
                     return;
                 };
-                let tile_pos = move_.tile_render_location(zoom);
                 let tile_size = move_.tile.tile_size();
+                // The tile is drawn scaled about its top-left corner, the picture about its
+                // centre: move the unscaled slot so that both put the picture in the same place.
+                let tile_pos = move_.tile_render_location(move_zoom)
+                    - tile_size.to_point().downscale(2.).upscale(1. - pull_scale);
 
                 let output = move_.output.clone();
                 let pointer_pos_within_output = move_.pointer_pos_within_output;
@@ -5296,7 +5790,7 @@ impl<W: LayoutElement> Layout<W> {
 
                 let tile_pos = tile_pos - ws_geo.loc;
                 ws.start_close_animation_for_tile(
-                    renderer, snapshot, tile_size, tile_pos, travel_to, blocker,
+                    renderer, snapshot, tile_size, tile_pos, travel_to, pull_scale, blocker,
                 );
                 return;
             }
@@ -5345,7 +5839,7 @@ impl<W: LayoutElement> Layout<W> {
         }
 
         let scale = Scale::from(move_.output.current_scale().fractional_scale());
-        let zoom = self.overview_zoom();
+        let zoom = self.interactive_move_zoom();
         let pos_in_backdrop = move_.tile_render_location(zoom);
         let xray_pos = XrayPos::new(pos_in_backdrop, zoom);
 

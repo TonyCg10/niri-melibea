@@ -240,6 +240,11 @@ Override the background effect options for this surface.
 - `saturation`: color saturation of the background (`0` is desaturated, `1` is normal, `2` is 200% saturation).
 - `window-shadows`: Melibea fork. Set to `false` to not draw window shadows under this surface's blur region, so the blur does not see them. `true` or absent: shadows are drawn as usual. Only tile shadows are cut, not the layer's own `shadow {}`. It applies to a layer drawn above the windows (overlay, and top unless a fullscreen window covers it) with blur not forced off, and through `popups` to the pop-ups of any layer; the region is clipped to the surface.
 - `specular-top`, `specular-bottom`: Melibea fork. Opacity (`0` to `1`) of a white edge light on the top-facing and bottom-facing edges of the blur region. Absent or `0`: no light. Works on layer surfaces and, through `popups`, on their pop-ups. Window rules parse these options and ignore them.
+- `falloff-inner`: distance in logical pixels from the bottom-left corner of the surface's clip geometry up to which the blur keeps full strength.
+- `falloff-outer`: distance in logical pixels from the same corner where the blur ends. Between the two distances the blur fades out.
+
+Set `falloff-inner` and `falloff-outer` together, with `falloff-inner` smaller than `falloff-outer`. With only one of them, niri logs a warning and draws the blur without falloff.
+Set `xray false` with the falloff; xray is on by default. The xray effect draws the workspace background and the backdrop as separate layers, and where both show (the overview, a workspace switch, a translucent workspace `background-color`) the fade band blends them wrong.
 
 See the [window effects page](./Window-Effects.md) for an overview of background effects.
 
@@ -263,6 +268,23 @@ layer-rule {
         window-shadows false
         specular-top 0.55
         specular-bottom 0.22
+    }
+}
+```
+
+```kdl
+// Blur the background of a corner surface fully near its bottom-left corner,
+// fading to no blur between 94 and 156 logical pixels away from it.
+layer-rule {
+    match namespace="^corner$"
+
+    background-effect {
+        blur true
+        xray false
+        noise 0.0
+        saturation 1.0
+        falloff-inner 94
+        falloff-outer 156
     }
 }
 ```

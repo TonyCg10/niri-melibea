@@ -1076,6 +1076,17 @@ pub struct BackgroundEffectRule {
     pub specular_top: Option<FloatOrInt<0, 1>>,
     #[knuffel(child, unwrap(argument))]
     pub specular_bottom: Option<FloatOrInt<0, 1>>,
+    #[knuffel(child, unwrap(argument))]
+    pub falloff_inner: Option<FloatOrInt<0, 65535>>,
+    #[knuffel(child, unwrap(argument))]
+    pub falloff_outer: Option<FloatOrInt<0, 65535>>,
+}
+
+impl BackgroundEffectRule {
+    /// Whether exactly one of `falloff-inner` and `falloff-outer` is set.
+    pub fn falloff_half_set(&self) -> bool {
+        self.falloff_inner.is_some() != self.falloff_outer.is_some()
+    }
 }
 
 /// Resolved background effect rule.
@@ -1112,6 +1123,12 @@ pub struct BackgroundEffect {
     /// Melibea fork: opacity of the white edge light on top- and bottom-facing edges.
     pub specular_top: Option<f64>,
     pub specular_bottom: Option<f64>,
+    /// Radial falloff of the effect from the bottom-left corner of its clip geometry, in
+    /// logical pixels: fully visible up to `falloff_inner`, gone at `falloff_outer`.
+    ///
+    /// Only active when both are set.
+    pub falloff_inner: Option<f64>,
+    pub falloff_outer: Option<f64>,
 }
 
 impl BackgroundEffect {
@@ -1120,6 +1137,11 @@ impl BackgroundEffect {
         let top = self.specular_top.unwrap_or(0.) as f32;
         let bottom = self.specular_bottom.unwrap_or(0.) as f32;
         (top > 0. || bottom > 0.).then_some((top, bottom))
+    }
+
+    /// Returns `(inner, outer)` when both falloff radii are set.
+    pub fn falloff(&self) -> Option<(f64, f64)> {
+        Some((self.falloff_inner?, self.falloff_outer?))
     }
 }
 
@@ -1146,6 +1168,14 @@ impl MergeWith<BackgroundEffectRule> for BackgroundEffect {
         if let Some(x) = part.specular_bottom {
             self.specular_bottom = Some(x.0);
         }
+
+        if let Some(x) = part.falloff_inner {
+            self.falloff_inner = Some(x.0);
+        }
+
+        if let Some(x) = part.falloff_outer {
+            self.falloff_outer = Some(x.0);
+        }
     }
 }
 
@@ -1155,6 +1185,17 @@ mod tests {
 
     use super::*;
     use crate::Config;
+
+    #[test]
+    fn falloff_needs_both_fields() {
+        let mut e = BackgroundEffect {
+            falloff_inner: Some(94.),
+            ..Default::default()
+        };
+        assert_eq!(e.falloff(), None);
+        e.falloff_outer = Some(156.);
+        assert_eq!(e.falloff(), Some((94., 156.)));
+    }
 
     #[test]
     fn parse_gradient_interpolation() {

@@ -11,6 +11,7 @@ use smithay::utils::{Logical, Point, Rectangle, Scale, Serial, Size};
 use super::closing_window::{ClosingWindow, ClosingWindowRenderElement};
 use super::scrolling::ColumnWidth;
 use super::tile::{Tile, TileRenderElement, TileRenderSnapshot};
+use super::travel::travel_config;
 use super::workspace::{InteractiveResize, ResolvedSize};
 use super::{
     visible_extent, ConfigureIntent, InteractiveResizeData, LayoutElement, Options, RemovedTile,
@@ -571,7 +572,7 @@ impl<W: LayoutElement> FloatingSpace<W> {
         let tile_size = tile.tile_size();
 
         self.start_close_animation_for_tile(
-            renderer, snapshot, tile_size, tile_pos, travel_to, blocker,
+            renderer, snapshot, tile_size, tile_pos, travel_to, 1., blocker,
         );
     }
 
@@ -605,6 +606,7 @@ impl<W: LayoutElement> FloatingSpace<W> {
         self.data.insert(to_idx, data);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn start_close_animation_for_tile(
         &mut self,
         renderer: &mut GlesRenderer,
@@ -612,15 +614,16 @@ impl<W: LayoutElement> FloatingSpace<W> {
         tile_size: Size<f64, Logical>,
         tile_pos: Point<f64, Logical>,
         travel_to: Option<Rectangle<f64, Logical>>,
+        start_scale: f64,
         blocker: TransactionBlocker,
     ) {
-        let anim = Animation::new(
-            self.clock.clone(),
-            0.,
-            1.,
-            0.,
-            self.options.animations.window_close.anim,
-        );
+        let config = self.options.animations.window_close.anim;
+        let config = if travel_to.is_some() {
+            travel_config(config)
+        } else {
+            config
+        };
+        let anim = Animation::new(self.clock.clone(), 0., 1., 0., config);
 
         let blocker = if self.options.disable_transactions {
             TransactionBlocker::completed()
@@ -630,7 +633,15 @@ impl<W: LayoutElement> FloatingSpace<W> {
 
         let scale = Scale::from(self.scale);
         let res = ClosingWindow::new(
-            renderer, snapshot, scale, tile_size, tile_pos, travel_to, blocker, anim,
+            renderer,
+            snapshot,
+            scale,
+            tile_size,
+            tile_pos,
+            travel_to,
+            start_scale,
+            blocker,
+            anim,
         );
         match res {
             Ok(closing) => {
@@ -1088,8 +1099,9 @@ impl<W: LayoutElement> FloatingSpace<W> {
         //
         // FIXME: I guess this should rather preserve the stacking order when the window is closed.
         for closing in self.closing_windows.iter().rev() {
-            let elem = closing.render(ctx.as_gles(), view_rect, scale);
-            push(elem.into());
+            closing.render(ctx.as_gles(), view_rect, scale, &mut |elem| {
+                push(elem.into())
+            });
         }
 
         let active = self.active_window_id.clone();

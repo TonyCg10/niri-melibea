@@ -45,6 +45,9 @@ pub struct Options {
     pub hide_window_shadows: bool,
     /// Melibea fork: edge light opacities `(top, bottom)`.
     pub specular: Option<(f32, f32)>,
+    /// Radial falloff (inner, outer) in logical pixels from the bottom-left corner of the clip
+    /// geometry. `None` means no falloff.
+    pub falloff: Option<(f64, f64)>,
 }
 
 impl Options {
@@ -53,6 +56,21 @@ impl Options {
             || self.blur
             || self.noise.is_some_and(|x| x > 0.)
             || self.saturation.is_some_and(|x| x != 1.)
+    }
+}
+
+/// Converts the falloff radii to the `falloff` shader uniform.
+///
+/// Off is `[0, 0]`. An outer radius of 0 or less is off too. The inner radius is clamped to
+/// just below the outer one so that `smoothstep()` never divides by zero or sees inverted edges.
+/// The margin is relative, so it survives the `f32` conversion and a later scaling of both radii.
+pub(super) fn falloff_uniform(falloff: Option<(f64, f64)>) -> [f32; 2] {
+    match falloff {
+        Some((inner, outer)) if outer > 0. => {
+            let outer = outer as f32;
+            [(inner as f32).min(outer * 0.9999).max(0.), outer]
+        }
+        _ => [0., 0.],
     }
 }
 
@@ -139,6 +157,7 @@ impl BackgroundEffect {
             offset: effect.offset,
             hide_window_shadows: effect.window_shadows == Some(false),
             specular: effect.specular(),
+            falloff: effect.falloff(),
         };
 
         // If we have some background effect but xray wasn't explicitly set, default it to true
@@ -201,6 +220,8 @@ impl BackgroundEffect {
         };
         let saturation = self.options.saturation.unwrap_or(saturation) as f32;
 
+        let falloff = falloff_uniform(self.options.falloff);
+
         if self.options.xray {
             let Some(xray) = ctx.xray else {
                 return;
@@ -214,13 +235,14 @@ impl BackgroundEffect {
                 blur,
                 noise,
                 saturation,
+                falloff,
                 &mut |elem| push(elem.into()),
             );
         } else {
             // Render non-xray effect.
             let elem = self
                 .nonxray
-                .render(ns, params, blur_options, noise, saturation);
+                .render(ns, params, blur_options, noise, saturation, falloff);
             push(elem.into());
         }
     }
@@ -350,4 +372,20 @@ pub fn render_for_tile(
         let xray_pos = xray_pos.offset(params.geometry.loc - geometry.loc);
         background_effect.render(ctx, ns, params, xray_pos, push);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn falloff_uniform_values() {
+        assert_eq!(falloff_uniform(None), [0., 0.]);
+        assert_eq!(falloff_uniform(Some((94., 156.))), [94., 156.]);
+        let [inner, outer] = falloff_uniform(Some((200., 156.)));
+        assert!(inner < outer && outer == 156.);
+        assert_eq!(falloff_uniform(Some((10., 0.))), [0., 0.]);
+        let [inner, outer] = falloff_uniform(Some((65535., 65535.)));
+        assert!(inner < outer && outer == 65535.);
+    }
 }

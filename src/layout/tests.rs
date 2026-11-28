@@ -732,6 +732,11 @@ enum Op {
         #[proptest(strategy = "1..=5usize")]
         window: usize,
     },
+    InteractiveMoveEndMinimizing {
+        #[proptest(strategy = "1..=5usize")]
+        window: usize,
+    },
+    RestoreWindow(#[proptest(strategy = "1..=5usize")] usize),
     DndUpdate {
         #[proptest(strategy = "1..=5usize")]
         output_idx: usize,
@@ -905,7 +910,7 @@ impl Op {
                 layout.unset_workspace_name(ws_ref);
             }
             Op::AddWindow { mut params } => {
-                if layout.has_window(&params.id) {
+                if layout.has_window(&params.id) || layout.is_minimized(&params.id) {
                     return;
                 }
                 if let Some(parent_id) = params.parent_id {
@@ -931,6 +936,10 @@ impl Op {
                 next_to_id,
             } => {
                 let mut found_next_to = false;
+
+                if layout.is_minimized(&params.id) {
+                    return;
+                }
 
                 if let Some(InteractiveMoveState::Moving(move_)) = &layout.interactive_move {
                     let win_id = move_.tile.window().0.id;
@@ -1001,6 +1010,10 @@ impl Op {
             } => {
                 let ws_name = format!("ws{ws_name}");
                 let mut ws_id = None;
+
+                if layout.is_minimized(&params.id) {
+                    return;
+                }
 
                 if let Some(InteractiveMoveState::Moving(move_)) = &layout.interactive_move {
                     if move_.tile.window().0.id == params.id {
@@ -1605,6 +1618,12 @@ impl Op {
             }
             Op::InteractiveMoveEnd { window } => {
                 layout.interactive_move_end(&window);
+            }
+            Op::InteractiveMoveEndMinimizing { window } => {
+                layout.interactive_move_end_minimizing(&window);
+            }
+            Op::RestoreWindow(id) => {
+                layout.restore_window(&id);
             }
             Op::DndUpdate { output_idx, px, py } => {
                 let name = format!("output{output_idx}");
@@ -4258,13 +4277,1210 @@ fn client_close_removes_minimized_state() {
     assert!(layout.windows().next().is_none());
 }
 
+/// Picks `window` up on output 1 and drags it past the threshold, leaving the pointer at
+/// (`px`, `py`) on that output.
+fn drag_window(layout: &mut Layout<TestWindow>, window: usize, px: f64, py: f64) {
+    drag_window_on_output(layout, 1, window, px, py);
+}
+
+fn drag_window_on_output(
+    layout: &mut Layout<TestWindow>,
+    output_idx: usize,
+    window: usize,
+    px: f64,
+    py: f64,
+) {
+    check_ops_on_layout(
+        layout,
+        [
+            Op::InteractiveMoveBegin {
+                window,
+                output_idx,
+                px: 0.,
+                py: 0.,
+            },
+            Op::InteractiveMoveUpdate {
+                window,
+                dx: 1000.,
+                dy: 500.,
+                output_idx,
+                px,
+                py,
+            },
+        ],
+    );
+    assert!(
+        matches!(
+            &layout.interactive_move,
+            Some(InteractiveMoveState::Moving(move_)) if *move_.tile.window().id() == window
+        ),
+        "the drag must have taken the window out of the layout"
+    );
+}
+
+fn minimized_ids(layout: &Layout<TestWindow>) -> Vec<usize> {
+    layout
+        .minimized_windows()
+        .map(|window| *window.id())
+        .collect()
+}
+
+fn three_columns() -> Layout<TestWindow> {
+    check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(2),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(3),
+        },
+    ])
+}
+
+#[test]
+fn drop_minimizes_a_moved_tiled_window_and_restores_it_to_its_origin() {
+    let mut layout = three_columns();
+    assert_eq!(scrolling_position(&layout, 2), Some((2, 1)));
+
+    // The pointer ends at the left edge, where a normal move end would insert a first column.
+    drag_window(&mut layout, 2, 0., 360.);
+    assert!(layout.interactive_move_end_minimizing(&2));
+    layout.verify_invariants();
+
+    assert!(layout.is_minimized(&2));
+    assert_eq!(minimized_ids(&layout), vec![2]);
+    assert!(!layout.has_window(&2));
+    assert!(layout.workspaces().all(|(_, _, ws)| !ws.has_window(&2)));
+    assert!(layout.interactive_move.is_none());
+
+    assert!(layout.restore_window(&2));
+    layout.verify_invariants();
+    assert_eq!(scrolling_position(&layout, 1), Some((1, 1)));
+    assert_eq!(scrolling_position(&layout, 2), Some((2, 1)));
+    assert_eq!(scrolling_position(&layout, 3), Some((3, 1)));
+}
+
+#[test]
+fn drop_minimizes_a_moved_floating_window_and_restores_it_floating() {
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(2),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::ToggleWindowFloating { id: None },
+    ]);
+    assert_eq!(floating_stack(&layout), vec![1]);
+    let picked_up_at = floating_pos(&layout, 1).unwrap();
+
+    // The pointer ends far from where the window was.
+    drag_window(&mut layout, 1, 900., 600.);
+    assert!(layout.interactive_move_end_minimizing(&1));
+    layout.verify_invariants();
+    assert!(layout.is_minimized(&1));
+    assert!(layout.workspaces().all(|(_, _, ws)| !ws.has_window(&1)));
+    assert!(layout.interactive_move.is_none());
+
+    assert!(layout.restore_window(&1));
+    layout.verify_invariants();
+    assert_eq!(floating_stack(&layout), vec![1]);
+    assert_eq!(floating_pos(&layout, 1), Some(picked_up_at));
+    assert_eq!(scrolling_position(&layout, 2), Some((1, 1)));
+}
+
+fn floating_pos(layout: &Layout<TestWindow>, id: usize) -> Option<(f64, f64)> {
+    layout.workspaces().find_map(|(_, _, workspace)| {
+        workspace
+            .tiles_with_ipc_layouts()
+            .find(|(tile, _)| tile.window().id() == &id)
+            .filter(|(_, layout)| layout.pos_in_scrolling_layout.is_none())
+            .and_then(|(_, layout)| layout.tile_pos_in_workspace_view)
+    })
+}
+
+#[test]
+fn drop_restores_a_window_to_the_layer_it_was_picked_up_from() {
+    // Picked up tiled, switched to floating mid-move: the origin is still its column.
+    let mut layout = three_columns();
+    drag_window(&mut layout, 2, 600., 400.);
+    check_ops_on_layout(&mut layout, [Op::ToggleWindowFloating { id: Some(2) }]);
+    assert!(layout.interactive_move_end_minimizing(&2));
+    layout.verify_invariants();
+    assert!(layout.restore_window(&2));
+    layout.verify_invariants();
+    assert_eq!(scrolling_position(&layout, 2), Some((2, 1)));
+    assert_eq!(floating_stack(&layout), Vec::<usize>::new());
+
+    // Picked up floating, switched to tiled mid-move: it comes back floating.
+    let mut layout = three_columns();
+    check_ops_on_layout(&mut layout, [Op::ToggleWindowFloating { id: Some(2) }]);
+    drag_window(&mut layout, 2, 600., 400.);
+    check_ops_on_layout(&mut layout, [Op::ToggleWindowFloating { id: Some(2) }]);
+    assert!(layout.interactive_move_end_minimizing(&2));
+    layout.verify_invariants();
+    assert!(layout.restore_window(&2));
+    layout.verify_invariants();
+    assert_eq!(floating_stack(&layout), vec![2]);
+    assert_eq!(scrolling_position(&layout, 2), None);
+}
+
+#[test]
+fn drop_below_the_drag_threshold_is_refused() {
+    let mut layout = three_columns();
+    check_ops_on_layout(
+        &mut layout,
+        [
+            Op::InteractiveMoveBegin {
+                window: 2,
+                output_idx: 1,
+                px: 0.,
+                py: 0.,
+            },
+            Op::InteractiveMoveUpdate {
+                window: 2,
+                dx: 1.,
+                dy: 0.,
+                output_idx: 1,
+                px: 1.,
+                py: 0.,
+            },
+        ],
+    );
+
+    assert!(!layout.interactive_move_end_minimizing(&2));
+    layout.verify_invariants();
+    assert!(!layout.is_minimized(&2));
+    assert_eq!(scrolling_position(&layout, 2), Some((2, 1)));
+    assert!(matches!(
+        &layout.interactive_move,
+        Some(InteractiveMoveState::Starting { window_id: 2, .. })
+    ));
+}
+
+#[test]
+fn drop_minimizes_the_moved_windows_visible_transients_with_it() {
+    let mut child = TestWindowParams::new(2);
+    child.parent_id = Some(1);
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::AddWindow { params: child },
+        Op::AddWindow {
+            params: TestWindowParams::new(3),
+        },
+    ]);
+
+    drag_window(&mut layout, 1, 600., 400.);
+    assert!(layout.interactive_move_end_minimizing(&1));
+    layout.verify_invariants();
+
+    assert!(layout.is_minimized(&1));
+    assert!(layout.is_minimized(&2));
+    assert!(!layout.is_minimized(&3));
+    // One family, one public entry.
+    assert_eq!(minimized_ids(&layout), vec![1]);
+    assert_eq!(
+        layout
+            .minimized_group_windows(&1)
+            .map(|window| *window.id())
+            .collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    assert_eq!(
+        layout
+            .windows()
+            .map(|(_, win)| *win.id())
+            .collect::<Vec<_>>(),
+        vec![3]
+    );
+
+    assert!(layout.restore_window(&1));
+    layout.verify_invariants();
+    assert!(layout.has_window(&1));
+    assert!(layout.has_window(&2));
+    assert!(layout.minimized_windows().next().is_none());
+}
+
+#[test]
+fn drop_keeps_a_tiled_transient_on_its_side_of_the_moved_parent() {
+    let mut child = TestWindowParams::new(2);
+    child.parent_id = Some(1);
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(4),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::AddWindow { params: child },
+        Op::AddWindow {
+            params: TestWindowParams::new(3),
+        },
+    ]);
+    assert_eq!(scrolling_position(&layout, 1), Some((2, 1)));
+    assert_eq!(scrolling_position(&layout, 2), Some((3, 1)));
+
+    drag_window(&mut layout, 1, 600., 400.);
+    assert!(layout.interactive_move_end_minimizing(&1));
+    layout.verify_invariants();
+    assert!(layout.restore_window(&1));
+    layout.verify_invariants();
+
+    assert_eq!(scrolling_position(&layout, 4), Some((1, 1)));
+    assert_eq!(scrolling_position(&layout, 1), Some((2, 1)));
+    assert_eq!(scrolling_position(&layout, 2), Some((3, 1)));
+    assert_eq!(scrolling_position(&layout, 3), Some((4, 1)));
+}
+
+#[test]
+fn drop_keeps_a_transient_in_the_column_of_the_moved_parent() {
+    let mut child = TestWindowParams::new(2);
+    child.parent_id = Some(1);
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::AddWindow { params: child },
+        Op::ConsumeOrExpelWindowLeft { id: None },
+        Op::AddWindow {
+            params: TestWindowParams::new(3),
+        },
+    ]);
+    assert_eq!(scrolling_position(&layout, 1), Some((1, 1)));
+    assert_eq!(scrolling_position(&layout, 2), Some((1, 2)));
+
+    drag_window(&mut layout, 1, 600., 400.);
+    assert!(layout.interactive_move_end_minimizing(&1));
+    layout.verify_invariants();
+    assert!(layout.restore_window(&1));
+    layout.verify_invariants();
+
+    assert_eq!(scrolling_position(&layout, 1), Some((1, 1)));
+    assert_eq!(scrolling_position(&layout, 2), Some((1, 2)));
+    assert_eq!(scrolling_position(&layout, 3), Some((2, 1)));
+}
+
+#[test]
+fn drop_of_a_transient_child_minimizes_the_family_of_its_visible_root() {
+    let mut child = TestWindowParams::new(2);
+    child.parent_id = Some(1);
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::AddWindow { params: child },
+    ]);
+    // The rule the minimize action applies to the same window.
+    assert_eq!(layout.minimization_family(&2), vec![1, 2]);
+
+    drag_window(&mut layout, 2, 600., 400.);
+    assert!(layout.interactive_move_end_minimizing(&2));
+    layout.verify_invariants();
+
+    assert_eq!(minimized_ids(&layout), vec![1]);
+    assert_eq!(
+        layout
+            .minimized_group_windows(&2)
+            .map(|window| *window.id())
+            .collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    assert!(layout.windows().next().is_none());
+
+    assert!(layout.restore_window(&1));
+    layout.verify_invariants();
+    assert_eq!(scrolling_position(&layout, 1), Some((1, 1)));
+    assert_eq!(scrolling_position(&layout, 2), Some((2, 1)));
+}
+
+#[test]
+fn drop_for_another_window_is_refused() {
+    let mut layout = three_columns();
+    drag_window(&mut layout, 1, 600., 400.);
+
+    assert!(!layout.interactive_move_end_minimizing(&2));
+    layout.verify_invariants();
+    assert!(layout.minimized_windows().next().is_none());
+    assert!(layout.workspaces().any(|(_, _, ws)| ws.has_window(&2)));
+    assert!(matches!(
+        &layout.interactive_move,
+        Some(InteractiveMoveState::Moving(move_)) if *move_.tile.window().id() == 1
+    ));
+}
+
+#[test]
+fn drop_without_a_move_is_refused() {
+    let mut layout = three_columns();
+    assert!(!layout.interactive_move_end_minimizing(&2));
+    layout.verify_invariants();
+    assert!(layout.minimized_windows().next().is_none());
+    assert_eq!(scrolling_position(&layout, 2), Some((2, 1)));
+}
+
+#[test]
+fn drop_ends_the_drag_scroll_gesture_of_the_move() {
+    let mut layout = three_columns();
+    drag_window(&mut layout, 2, 600., 400.);
+    assert!(layout
+        .workspaces()
+        .any(|(_, _, ws)| ws.scrolling().view_offset().is_dnd_scroll()));
+
+    assert!(layout.interactive_move_end_minimizing(&2));
+    assert!(layout
+        .workspaces()
+        .all(|(_, _, ws)| !ws.scrolling().view_offset().is_dnd_scroll()));
+}
+
+#[test]
+fn drop_with_closed_origin_neighbors_restores_next_to_the_survivors() {
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(2),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(3),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(4),
+        },
+    ]);
+
+    drag_window(&mut layout, 2, 600., 400.);
+    check_ops_on_layout(&mut layout, [Op::CloseWindow(1), Op::CloseWindow(3)]);
+    assert!(layout.interactive_move_end_minimizing(&2));
+    layout.verify_invariants();
+
+    assert!(layout.restore_window(&2));
+    layout.verify_invariants();
+    // 4 was two columns to the right of 2 and is the only neighbour left.
+    assert_eq!(scrolling_position(&layout, 2), Some((1, 1)));
+    assert_eq!(scrolling_position(&layout, 4), Some((2, 1)));
+}
+
+#[test]
+fn drop_after_the_origin_workspace_is_gone_restores_to_the_active_one() {
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(2),
+        },
+        // 2 is alone on the second workspace.
+        Op::MoveWindowToWorkspaceDown(true),
+        Op::CompleteAnimations,
+    ]);
+    let origin_workspace = layout
+        .workspaces()
+        .find_map(|(_, _, ws)| ws.has_window(&2).then(|| ws.id()))
+        .unwrap();
+
+    drag_window(&mut layout, 2, 600., 400.);
+    // Leaving the now empty workspace lets niri clean it up.
+    check_ops_on_layout(
+        &mut layout,
+        [
+            Op::FocusWorkspaceUp,
+            Op::CompleteAnimations,
+            Op::Refresh { is_active: true },
+        ],
+    );
+    assert!(layout
+        .workspaces()
+        .all(|(_, _, ws)| ws.id() != origin_workspace));
+
+    assert!(layout.interactive_move_end_minimizing(&2));
+    layout.verify_invariants();
+    assert!(layout.restore_window(&2));
+    layout.verify_invariants();
+
+    let active = layout.active_workspace().unwrap();
+    assert!(active.has_window(&1));
+    assert!(active.has_window(&2));
+}
+
+#[test]
+fn drop_after_the_origin_output_is_gone_still_minimizes_and_restores() {
+    let mut layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddOutput(2),
+        Op::FocusOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams::new(1),
+        },
+        Op::AddWindow {
+            params: TestWindowParams::new(2),
+        },
+    ]);
+
+    drag_window(&mut layout, 2, 600., 400.);
+    check_ops_on_layout(&mut layout, [Op::RemoveOutput(1)]);
+    assert!(layout.interactive_move_end_minimizing(&2));
+    layout.verify_invariants();
+    assert_eq!(minimized_ids(&layout), vec![2]);
+
+    assert!(layout.restore_window(&2));
+    layout.verify_invariants();
+    assert!(layout.has_window(&2));
+
+    // The same with no output left at all.
+    drag_window_on_output(&mut layout, 2, 2, 600., 400.);
+    check_ops_on_layout(&mut layout, [Op::RemoveOutput(2)]);
+    assert!(layout.interactive_move_end_minimizing(&2));
+    layout.verify_invariants();
+    assert!(layout.restore_window(&2));
+    layout.verify_invariants();
+    assert!(layout.has_window(&2));
+}
+
+#[test]
+fn drop_without_a_captured_anchor_still_minimizes_and_restores_in_its_layer() {
+    // Tiled.
+    let mut layout = three_columns();
+    drag_window(&mut layout, 2, 600., 400.);
+    let Some(InteractiveMoveState::Moving(move_)) = &mut layout.interactive_move else {
+        unreachable!()
+    };
+    move_.origin.restore_anchor = None;
+    assert!(layout.interactive_move_end_minimizing(&2));
+    layout.verify_invariants();
+    assert_eq!(minimized_ids(&layout), vec![2]);
+    assert!(layout.restore_window(&2));
+    layout.verify_invariants();
+    assert!(scrolling_position(&layout, 2).is_some());
+
+    // Floating.
+    let mut layout = three_columns();
+    check_ops_on_layout(&mut layout, [Op::ToggleWindowFloating { id: Some(2) }]);
+    drag_window(&mut layout, 2, 600., 400.);
+    let Some(InteractiveMoveState::Moving(move_)) = &mut layout.interactive_move else {
+        unreachable!()
+    };
+    move_.origin.restore_anchor = None;
+    assert!(layout.interactive_move_end_minimizing(&2));
+    layout.verify_invariants();
+    assert!(layout.restore_window(&2));
+    layout.verify_invariants();
+    assert_eq!(floating_stack(&layout), vec![2]);
+}
+
+#[test]
+fn interactive_move_pointer_is_the_output_local_pointer_of_a_moving_window() {
+    let mut layout = three_columns();
+    assert!(layout.interactive_move_pointer().is_none());
+
+    check_ops_on_layout(
+        &mut layout,
+        [Op::InteractiveMoveBegin {
+            window: 2,
+            output_idx: 1,
+            px: 0.,
+            py: 0.,
+        }],
+    );
+    assert!(
+        layout.interactive_move_pointer().is_none(),
+        "a move below the threshold has no drop position"
+    );
+
+    check_ops_on_layout(
+        &mut layout,
+        [Op::InteractiveMoveUpdate {
+            window: 2,
+            dx: 1000.,
+            dy: 500.,
+            output_idx: 1,
+            px: 37.,
+            py: 695.,
+        }],
+    );
+    let (output, pos) = layout.interactive_move_pointer().unwrap();
+    assert_eq!(output.name(), "output1");
+    assert_eq!(pos, Point::from((37., 695.)));
+}
+
+#[test]
+fn interactive_moving_window_is_the_window_of_a_move_in_moving_state() {
+    let mut layout = three_columns();
+    assert!(layout.interactive_moving_window().is_none());
+
+    check_ops_on_layout(
+        &mut layout,
+        [Op::InteractiveMoveBegin {
+            window: 2,
+            output_idx: 1,
+            px: 0.,
+            py: 0.,
+        }],
+    );
+    assert!(layout.interactive_moving_window().is_none());
+
+    drag_window(&mut layout, 2, 37., 695.);
+    assert_eq!(layout.interactive_moving_window().map(|w| *w.id()), Some(2));
+    assert!(!layout.interactive_move_began_in_overview());
+}
+
+#[test]
+fn a_move_remembers_whether_the_overview_was_open_when_it_started() {
+    let mut layout = three_columns();
+    check_ops_on_layout(&mut layout, [Op::ToggleOverview]);
+    drag_window(&mut layout, 2, 37., 695.);
+    assert!(layout.interactive_move_began_in_overview());
+
+    // Closing the overview mid-move does not rewrite the past.
+    check_ops_on_layout(&mut layout, [Op::ToggleOverview]);
+    assert!(layout.interactive_move_began_in_overview());
+
+    let mut layout = three_columns();
+    drag_window(&mut layout, 2, 37., 695.);
+    check_ops_on_layout(&mut layout, [Op::ToggleOverview]);
+    assert!(!layout.interactive_move_began_in_overview());
+}
+
+fn test_drop_zone() -> niri_config::MinimizeDropZone {
+    niri_config::MinimizeDropZone {
+        corner: niri_config::DropZoneCorner::BottomLeft,
+        radius: 200.,
+        anchor: niri_config::DropZoneAnchor {
+            x: 65.,
+            y: -105.,
+            width: 40.,
+            height: 40.,
+        },
+    }
+}
+
+fn drop_zone_options() -> Options {
+    Options {
+        minimize_drop_zone: Some(test_drop_zone()),
+        ..Default::default()
+    }
+}
+
+/// Moves the pointer of the ongoing move of `window` on output 1, without a drag delta.
+fn move_pointer(layout: &mut Layout<TestWindow>, window: usize, px: f64, py: f64) {
+    check_ops_on_layout(
+        layout,
+        [Op::InteractiveMoveUpdate {
+            window,
+            dx: 0.,
+            dy: 0.,
+            output_idx: 1,
+            px,
+            py,
+        }],
+    );
+}
+
+fn advance_ms(layout: &mut Layout<TestWindow>, msec: i32, times: usize) {
+    for _ in 0..times {
+        check_ops_on_layout(layout, [Op::AdvanceAnimations { msec_delta: msec }]);
+    }
+}
+
+fn active_view_offset(layout: &Layout<TestWindow>) -> f64 {
+    layout
+        .active_workspace()
+        .unwrap()
+        .scrolling()
+        .view_offset()
+        .current()
+}
+
+fn four_columns_with_drop_zone() -> Layout<TestWindow> {
+    check_ops_with_options(
+        drop_zone_options(),
+        [
+            Op::AddOutput(1),
+            Op::AddWindow {
+                params: TestWindowParams::new(1),
+            },
+            Op::AddWindow {
+                params: TestWindowParams::new(2),
+            },
+            Op::AddWindow {
+                params: TestWindowParams::new(3),
+            },
+            Op::AddWindow {
+                params: TestWindowParams::new(4),
+            },
+        ],
+    )
+}
+
+#[test]
+fn pointer_in_the_drop_zone_sets_the_flag_and_leaving_clears_it() {
+    let mut layout = four_columns_with_drop_zone();
+    assert!(!layout.interactive_move_in_drop_zone());
+
+    drag_window(&mut layout, 2, 50., 700.);
+    assert!(layout.interactive_move_in_drop_zone());
+
+    move_pointer(&mut layout, 2, 400., 300.);
+    assert!(!layout.interactive_move_in_drop_zone());
+
+    move_pointer(&mut layout, 2, 50., 700.);
+    assert!(layout.interactive_move_in_drop_zone());
+
+    // The overview turns the zone off at once, without a pointer motion.
+    check_ops_on_layout(&mut layout, [Op::ToggleOverview]);
+    assert!(!layout.interactive_move_in_drop_zone());
+    move_pointer(&mut layout, 2, 50., 700.);
+    assert!(!layout.interactive_move_in_drop_zone());
+}
+
+#[test]
+fn a_move_that_began_in_the_overview_never_enters_the_drop_zone() {
+    let mut layout = four_columns_with_drop_zone();
+    check_ops_on_layout(&mut layout, [Op::ToggleOverview]);
+    drag_window(&mut layout, 2, 50., 700.);
+    assert!(layout.interactive_move_began_in_overview());
+
+    // Such a move is not reported over IPC, so closing the overview must not arm the zone.
+    check_ops_on_layout(&mut layout, [Op::ToggleOverview]);
+    move_pointer(&mut layout, 2, 50., 700.);
+    assert!(!layout.interactive_move_in_drop_zone());
+}
+
+#[test]
+fn a_move_below_the_drag_threshold_is_not_in_the_drop_zone() {
+    let mut layout = four_columns_with_drop_zone();
+    check_ops_on_layout(
+        &mut layout,
+        [
+            Op::InteractiveMoveBegin {
+                window: 2,
+                output_idx: 1,
+                px: 50.,
+                py: 700.,
+            },
+            Op::InteractiveMoveUpdate {
+                window: 2,
+                dx: 1.,
+                dy: 1.,
+                output_idx: 1,
+                px: 50.,
+                py: 700.,
+            },
+        ],
+    );
+    assert!(!layout.interactive_move_in_drop_zone());
+}
+
+#[test]
+fn the_pull_follows_the_pointer_and_is_zero_outside_its_reach() {
+    let mut layout = four_columns_with_drop_zone();
+    assert_eq!(layout.interactive_move_pull(), 0.);
+
+    drag_window(&mut layout, 2, 50., 700.);
+    assert!(layout.interactive_move_pull() > 0.);
+
+    // Far from the corner (the test output is 1280x720), the pull is gone.
+    move_pointer(&mut layout, 2, 600., 100.);
+    assert_eq!(layout.interactive_move_pull(), 0.);
+
+    // Just outside the zone the pull still reaches.
+    move_pointer(&mut layout, 2, 50., 500.);
+    assert!(!layout.interactive_move_in_drop_zone());
+    assert!(layout.interactive_move_pull() > 0.);
+}
+
+#[test]
+fn the_pull_is_zero_while_the_move_is_still_starting() {
+    let mut layout = four_columns_with_drop_zone();
+    check_ops_on_layout(
+        &mut layout,
+        [
+            Op::InteractiveMoveBegin {
+                window: 2,
+                output_idx: 1,
+                px: 50.,
+                py: 700.,
+            },
+            Op::InteractiveMoveUpdate {
+                window: 2,
+                dx: 1.,
+                dy: 1.,
+                output_idx: 1,
+                px: 50.,
+                py: 700.,
+            },
+        ],
+    );
+    assert_eq!(layout.interactive_move_pull(), 0.);
+}
+
+#[test]
+fn the_pull_is_zero_with_the_overview_open_or_a_move_begun_in_it() {
+    let mut layout = four_columns_with_drop_zone();
+    drag_window(&mut layout, 2, 50., 700.);
+    assert!(layout.interactive_move_pull() > 0.);
+
+    check_ops_on_layout(&mut layout, [Op::ToggleOverview]);
+    assert_eq!(layout.interactive_move_pull(), 0.);
+    check_ops_on_layout(&mut layout, [Op::ToggleOverview]);
+
+    let mut layout = four_columns_with_drop_zone();
+    check_ops_on_layout(&mut layout, [Op::ToggleOverview]);
+    drag_window(&mut layout, 2, 50., 700.);
+    assert!(layout.interactive_move_began_in_overview());
+    check_ops_on_layout(&mut layout, [Op::ToggleOverview]);
+    assert_eq!(layout.interactive_move_pull(), 0.);
+}
+
+#[test]
+fn the_pull_is_zero_without_a_configured_zone() {
+    let mut layout = three_columns();
+    drag_window(&mut layout, 2, 10., 710.);
+    assert_eq!(layout.interactive_move_pull(), 0.);
+}
+
+#[test]
+fn without_a_configured_zone_the_corner_is_not_a_drop_zone() {
+    let mut layout = three_columns();
+    drag_window(&mut layout, 2, 10., 710.);
+    assert!(!layout.interactive_move_in_drop_zone());
+}
+
+/// 290 px from the bottom-left corner of the test output: outside the zone of radius 200, at a
+/// pull of exactly 0.5.
+const HALF_PULL_POINTER: (f64, f64) = (174., 488.);
+
+fn moved_tile(layout: &Layout<TestWindow>) -> &Tile<TestWindow> {
+    &layout
+        .interactive_move
+        .as_ref()
+        .and_then(|move_| move_.moving())
+        .expect("a move in Moving state")
+        .tile
+}
+
+fn workspace_tile(layout: &Layout<TestWindow>, window: usize) -> &Tile<TestWindow> {
+    layout
+        .workspaces()
+        .flat_map(|(_, _, ws)| ws.tiles())
+        .find(|tile| *tile.window().id() == window)
+        .expect("the window must be on a workspace")
+}
+
+#[test]
+fn a_pulled_tile_is_still_hit_under_the_pointer() {
+    let mut layout = four_columns_with_drop_zone();
+    // 100 px from the corner (0, 720): full pull.
+    let pointer = Point::from((60., 640.));
+    drag_window(&mut layout, 2, pointer.x, pointer.y);
+    // Let the tile settle under the pointer from where it was picked up.
+    check_ops_on_layout(&mut layout, [Op::CompleteAnimations]);
+    assert_eq!(layout.interactive_move_pull(), 1.);
+
+    let output = layout.outputs().next().unwrap().clone();
+    let move_ = layout.interactive_move.as_ref().unwrap().moving().unwrap();
+    let full_loc = move_.tile_render_location(1.);
+    let far_corner = full_loc + move_.tile.tile_size().to_point() - Point::from((1., 1.));
+
+    let under_pointer =
+        layout.interactive_moved_window_under(&output, pointer + Point::from((1., 1.)));
+    assert_eq!(under_pointer.map(|(win, _)| *win.id()), Some(2));
+
+    // Inside the full-size tile, but outside its drawing at 0.4 of the size.
+    assert!(layout
+        .interactive_moved_window_under(&output, far_corner)
+        .is_none());
+}
+
+#[test]
+fn the_pull_alpha_follows_the_pointer_and_clears_when_the_move_ends() {
+    let mut layout = four_columns_with_drop_zone();
+    let (px, py) = HALF_PULL_POINTER;
+    drag_window(&mut layout, 2, px, py);
+    assert_eq!(layout.interactive_move_pull(), 0.5);
+    layout.update_render_elements(None);
+    assert_eq!(moved_tile(&layout).pull_alpha(), drop_zone::pull_alpha(0.5));
+
+    move_pointer(&mut layout, 2, 600., 100.);
+    layout.update_render_elements(None);
+    assert_eq!(moved_tile(&layout).pull_alpha(), 1.);
+
+    move_pointer(&mut layout, 2, px, py);
+    layout.update_render_elements(None);
+    assert!(moved_tile(&layout).pull_alpha() < 1.);
+    check_ops_on_layout(&mut layout, [Op::InteractiveMoveEnd { window: 2 }]);
+    assert_eq!(workspace_tile(&layout, 2).pull_alpha(), 1.);
+
+    // A drop leaves no pull alpha on the tile that later comes back.
+    drag_window(&mut layout, 2, 50., 700.);
+    layout.update_render_elements(None);
+    assert!(moved_tile(&layout).pull_alpha() < 1.);
+    assert!(layout.interactive_move_end_minimizing(&2));
+    assert!(layout.restore_window(&2));
+    layout.verify_invariants();
+    check_ops_on_layout(&mut layout, [Op::CompleteAnimations]);
+    let tile = workspace_tile(&layout, 2);
+    assert_eq!(tile.pull_alpha(), 1.);
+    assert_eq!(tile.render_alpha(), 1.);
+    assert_eq!(tile.render_scale(), 1.);
+}
+
+#[test]
+fn releasing_a_tiled_move_does_not_dip_its_alpha() {
+    let mut layout = three_columns();
+    drag_window(&mut layout, 2, 600., 300.);
+    assert_eq!(moved_tile(&layout).render_alpha(), 1.);
+
+    check_ops_on_layout(&mut layout, [Op::InteractiveMoveEnd { window: 2 }]);
+    for _ in 0..30 {
+        assert_eq!(workspace_tile(&layout, 2).render_alpha(), 1.);
+        advance_ms(&mut layout, 16, 1);
+    }
+}
+
+#[test]
+fn a_release_outside_the_zone_grows_the_tile_back_without_a_jump() {
+    let mut layout = four_columns_with_drop_zone();
+    let (px, py) = HALF_PULL_POINTER;
+    drag_window(&mut layout, 2, px, py);
+    layout.update_render_elements(None);
+    assert!(!layout.interactive_move_in_drop_zone());
+    let pulled_scale = drop_zone::pull_scale(0.5);
+    assert_eq!(layout.interactive_move_zoom(), pulled_scale);
+    let pulled_alpha = moved_tile(&layout).render_alpha();
+    assert_eq!(pulled_alpha, drop_zone::pull_alpha(0.5));
+    let pulled_loc = layout
+        .interactive_move
+        .as_ref()
+        .unwrap()
+        .moving()
+        .unwrap()
+        .tile_render_location(pulled_scale);
+
+    check_ops_on_layout(&mut layout, [Op::InteractiveMoveEnd { window: 2 }]);
+    let tile = workspace_tile(&layout, 2);
+    assert_eq!(tile.render_scale(), pulled_scale);
+    assert_eq!(tile.render_alpha(), pulled_alpha);
+
+    // The tile shrinks about its centre now; its drawing starts where the pulled one was.
+    let mon = layout.monitors().next().unwrap();
+    let (loc, centre) = mon
+        .workspaces_with_render_geo()
+        .find_map(|(ws, ws_geo)| {
+            ws.tiles_with_render_positions()
+                .find(|(tile, _, _)| *tile.window().id() == 2)
+                .map(|(tile, offset, _)| {
+                    let centre = tile.animated_tile_size().downscale(2.).to_point();
+                    (ws_geo.loc + offset, centre)
+                })
+        })
+        .unwrap();
+    let drawn_loc = loc + centre.upscale(1. - pulled_scale);
+    assert!(
+        (drawn_loc.x - pulled_loc.x).abs() < 1e-6,
+        "{drawn_loc:?} {pulled_loc:?}"
+    );
+    assert!(
+        (drawn_loc.y - pulled_loc.y).abs() < 1e-6,
+        "{drawn_loc:?} {pulled_loc:?}"
+    );
+
+    advance_ms(&mut layout, 16, 2);
+    let tile = workspace_tile(&layout, 2);
+    assert!(tile.render_scale() > pulled_scale && tile.render_scale() < 1.);
+    assert!(tile.render_alpha() > pulled_alpha && tile.render_alpha() < 1.);
+
+    check_ops_on_layout(&mut layout, [Op::CompleteAnimations]);
+    let tile = workspace_tile(&layout, 2);
+    assert_eq!(tile.render_scale(), 1.);
+    assert_eq!(tile.render_alpha(), 1.);
+}
+
+#[test]
+fn a_floating_release_in_the_pull_lands_with_the_grab_under_the_pointer() {
+    let mut layout = check_ops_with_options(
+        drop_zone_options(),
+        [
+            Op::AddOutput(1),
+            Op::AddWindow {
+                params: TestWindowParams {
+                    is_floating: true,
+                    ..TestWindowParams::new(1)
+                },
+            },
+        ],
+    );
+    let (px, py) = HALF_PULL_POINTER;
+    drag_window(&mut layout, 1, px, py);
+    check_ops_on_layout(&mut layout, [Op::CompleteAnimations]);
+    let full_size_loc = layout
+        .interactive_move
+        .as_ref()
+        .unwrap()
+        .moving()
+        .unwrap()
+        .tile_render_location(1.);
+
+    check_ops_on_layout(
+        &mut layout,
+        [Op::InteractiveMoveEnd { window: 1 }, Op::CompleteAnimations],
+    );
+    let mon = layout.monitors().next().unwrap();
+    let (ws, ws_geo) = mon.workspaces_with_render_geo().next().unwrap();
+    let (_, tile_offset, _) = ws.tiles_with_render_positions().next().unwrap();
+    assert_eq!(ws_geo.loc + tile_offset, full_size_loc);
+}
+
+#[test]
+fn the_pull_multiplies_with_other_zoom_and_keeps_the_grab_under_the_pointer() {
+    let mut layout = check_ops_with_options(
+        drop_zone_options(),
+        [
+            Op::AddScaledOutput {
+                id: 1,
+                scale: 1.5,
+                layout_config: None,
+            },
+            Op::AddWindow {
+                params: TestWindowParams {
+                    rules: Some(ResolvedWindowRules {
+                        scale: Some(0.8),
+                        ..ResolvedWindowRules::default()
+                    }),
+                    ..TestWindowParams::new(1)
+                },
+            },
+        ],
+    );
+    // The output is 853x480 logical at scale 1.5; this is 290 px from its bottom-left corner.
+    let (px, py) = (174., 248.);
+    drag_window(&mut layout, 1, px, py);
+    assert_eq!(layout.interactive_move_pull(), 0.5);
+
+    // Open the overview part way and close it: while it zooms back out, the pull applies again.
+    check_ops_on_layout(
+        &mut layout,
+        [
+            Op::ToggleOverview,
+            Op::AdvanceAnimations { msec_delta: 100 },
+            Op::ToggleOverview,
+        ],
+    );
+    let overview_zoom = layout.overview_zoom();
+    assert!(overview_zoom < 1.);
+    assert_eq!(layout.interactive_move_pull(), 0.5);
+    let zoom = layout.interactive_move_zoom();
+    assert_eq!(zoom, overview_zoom * drop_zone::pull_scale(0.5));
+
+    let move_ = layout.interactive_move.as_ref().unwrap().moving().unwrap();
+    let window_size = move_.tile.window_size();
+    let grab = Point::from((
+        window_size.w * move_.pointer_ratio_within_window.0,
+        window_size.h * move_.pointer_ratio_within_window.1,
+    )) + move_.tile.window_loc()
+        - move_.tile.render_offset();
+    let grab_drawn_at = move_.tile_render_location(zoom) + grab.upscale(zoom);
+    // Within the rounding of the tile position to physical pixels.
+    assert!((grab_drawn_at.x - px).abs() <= 0.5 / 1.5 + 1e-9);
+    assert!((grab_drawn_at.y - py).abs() <= 0.5 / 1.5 + 1e-9);
+
+    // The scale rule stays the tile's own; the pull is applied on top of it, not instead.
+    assert_eq!(move_.tile.render_scale(), 0.8);
+}
+
+#[test]
+fn opening_the_overview_in_the_pull_restores_the_tile_at_once() {
+    let mut layout = four_columns_with_drop_zone();
+    drag_window(&mut layout, 2, 50., 700.);
+    layout.update_render_elements(None);
+    assert!(layout.interactive_move_zoom() < 1.);
+    assert!(moved_tile(&layout).pull_alpha() < 1.);
+
+    check_ops_on_layout(&mut layout, [Op::ToggleOverview]);
+    assert_eq!(layout.interactive_move_zoom(), layout.overview_zoom());
+    layout.update_render_elements(None);
+    assert_eq!(moved_tile(&layout).pull_alpha(), 1.);
+}
+
+#[test]
+fn a_config_reload_without_the_zone_restores_a_pulled_tile_next_frame() {
+    let mut layout = four_columns_with_drop_zone();
+    drag_window(&mut layout, 2, 50., 700.);
+    layout.update_render_elements(None);
+    assert!(layout.interactive_move_zoom() < 1.);
+    assert!(moved_tile(&layout).pull_alpha() < 1.);
+
+    check_ops_on_layout(
+        &mut layout,
+        [Op::UpdateConfig {
+            layout_config: Box::default(),
+        }],
+    );
+    layout.update_render_elements(None);
+    assert_eq!(layout.interactive_move_zoom(), 1.);
+    assert_eq!(moved_tile(&layout).pull_alpha(), 1.);
+}
+
+#[test]
+fn without_a_zone_the_moved_tile_is_drawn_as_before() {
+    let mut layout = three_columns();
+    drag_window(&mut layout, 2, 50., 700.);
+    layout.update_render_elements(None);
+    assert_eq!(layout.interactive_move_zoom(), 1.);
+    assert_eq!(moved_tile(&layout).pull_alpha(), 1.);
+    assert_eq!(moved_tile(&layout).render_alpha(), 1.);
+}
+
+#[test]
+fn a_config_reload_without_the_zone_clears_the_flag_and_the_move_ends_normally() {
+    let mut layout = four_columns_with_drop_zone();
+    drag_window(&mut layout, 2, 50., 700.);
+    assert!(layout.interactive_move_in_drop_zone());
+
+    // UpdateConfig builds options from defaults, which have no zone.
+    check_ops_on_layout(
+        &mut layout,
+        [Op::UpdateConfig {
+            layout_config: Box::default(),
+        }],
+    );
+    assert!(!layout.interactive_move_in_drop_zone());
+
+    check_ops_on_layout(&mut layout, [Op::InteractiveMoveEnd { window: 2 }]);
+    assert!(layout.has_window(&2));
+    assert!(layout.minimized_windows().next().is_none());
+}
+
+#[test]
+fn a_removed_output_under_the_pointer_is_not_a_drop_zone() {
+    let mut layout = check_ops_with_options(
+        drop_zone_options(),
+        [
+            Op::AddOutput(1),
+            Op::AddOutput(2),
+            Op::AddWindow {
+                params: TestWindowParams::new(1),
+            },
+        ],
+    );
+    drag_window(&mut layout, 1, 50., 700.);
+    assert!(layout.interactive_move_in_drop_zone());
+
+    check_ops_on_layout(&mut layout, [Op::RemoveOutput(1)]);
+    assert!(!layout.interactive_move_in_drop_zone());
+
+    check_ops_on_layout(&mut layout, [Op::InteractiveMoveEnd { window: 1 }]);
+    assert!(layout.has_window(&1));
+    assert!(layout.minimized_windows().next().is_none());
+}
+
+#[test]
+fn edge_gestures_do_not_start_inside_the_drop_zone() {
+    // (10, 700) is inside both the zone and the dnd-edge-view-scroll strip on the left.
+    let mut layout = four_columns_with_drop_zone();
+    drag_window(&mut layout, 4, 10., 700.);
+    assert!(layout.interactive_move_in_drop_zone());
+    let before = active_view_offset(&layout);
+    advance_ms(&mut layout, 50, 10);
+    assert_eq!(active_view_offset(&layout), before);
+
+    // Control: the same strip outside the zone scrolls the view.
+    let mut layout = four_columns_with_drop_zone();
+    drag_window(&mut layout, 4, 10., 300.);
+    assert!(!layout.interactive_move_in_drop_zone());
+    let before = active_view_offset(&layout);
+    advance_ms(&mut layout, 50, 10);
+    assert_ne!(active_view_offset(&layout), before);
+}
+
+#[test]
+fn entering_the_drop_zone_cancels_a_pending_edge_scroll() {
+    let mut layout = four_columns_with_drop_zone();
+    drag_window(&mut layout, 4, 10., 300.);
+    let before = active_view_offset(&layout);
+
+    // Count down part of the default 100 ms delay in the strip, outside the zone.
+    advance_ms(&mut layout, 30, 2);
+    assert_eq!(active_view_offset(&layout), before);
+
+    move_pointer(&mut layout, 4, 10., 700.);
+    advance_ms(&mut layout, 50, 10);
+    assert_eq!(active_view_offset(&layout), before);
+
+    // Back in the strip outside the zone the delay starts over: nothing moves before it ends.
+    move_pointer(&mut layout, 4, 10., 300.);
+    advance_ms(&mut layout, 30, 2);
+    assert_eq!(active_view_offset(&layout), before);
+    advance_ms(&mut layout, 50, 4);
+    assert_ne!(active_view_offset(&layout), before);
+}
+
+#[test]
+fn the_drop_family_of_a_moved_window_is_its_minimization_family() {
+    let mut child = TestWindowParams::new(2);
+    child.parent_id = Some(1);
+    let mut layout = check_ops_with_options(
+        drop_zone_options(),
+        [
+            Op::AddOutput(1),
+            Op::AddWindow {
+                params: TestWindowParams::new(1),
+            },
+            Op::AddWindow { params: child },
+            Op::AddWindow {
+                params: TestWindowParams::new(3),
+            },
+        ],
+    );
+    assert_eq!(layout.minimization_family(&1), vec![1, 2]);
+    assert!(layout.interactive_move_minimization_family(&1).is_empty());
+
+    drag_window(&mut layout, 1, 50., 700.);
+    assert_eq!(layout.interactive_move_minimization_family(&1), vec![1, 2]);
+    assert!(layout.interactive_move_minimization_family(&3).is_empty());
+    // The bind path still refuses during a move.
+    assert!(layout.minimization_family(&3).is_empty());
+}
+
+#[test]
+fn the_drop_transition_travels_to_the_zone_anchor_in_workspace_space() {
+    let mut layout = four_columns_with_drop_zone();
+    assert_eq!(
+        layout.interactive_move_drop_transition(),
+        ResolvedTransition::Generic
+    );
+
+    drag_window(&mut layout, 2, 50., 700.);
+    // 1280×720 output: the anchor sits at (65, 720 - 105); the workspace fills the output.
+    assert_eq!(
+        layout.interactive_move_drop_transition(),
+        ResolvedTransition::Anchored(Rectangle::new(
+            Point::from((65., 615.)),
+            Size::from((40., 40.))
+        ))
+    );
+}
+
 fn parent_id_causes_loop(layout: &Layout<TestWindow>, id: usize, mut parent_id: usize) -> bool {
     if parent_id == id {
         return true;
     }
 
     'outer: loop {
-        for (_, win) in layout.windows() {
+        // A minimized window keeps its parent and comes back with it, so it is part of the chain.
+        let visible = layout.windows().map(|(_, win)| win);
+        for win in visible.chain(layout.minimized_windows_with_descendants()) {
             if win.0.id == parent_id {
                 match win.0.parent_id.get() {
                     Some(new_parent_id) => {
@@ -4453,6 +5669,95 @@ proptest! {
         };
 
         check_ops_with_options(options, ops);
+    }
+
+    // The plain random test rarely lines up a begin, an update and a minimizing end on one
+    // window. This one always drops a window, with random operations before the pick-up, during
+    // the move (so the origin can go stale) and between the drop and the restore.
+    #[test]
+    fn random_operations_around_a_minimizing_drop_dont_panic(
+        ops: Vec<Op>,
+        // Where the pick-up and the drop cut into `ops`.
+        cuts in (0..=100usize, 0..=100usize),
+        params: TestWindowParams,
+        (px, py) in (-20000f64..20000f64, -20000f64..20000f64),
+        layout_config in arbitrary_layout_part(),
+    ) {
+        let options = Options {
+            layout: niri_config::Layout::from_part(&layout_config),
+            ..Default::default()
+        };
+        let mut layout = Layout::with_options(Clock::with_time(Duration::ZERO), options);
+        let window = params.id;
+
+        let pick_up = cuts.0.min(cuts.1).min(ops.len());
+        let drop = cuts.0.max(cuts.1).min(ops.len());
+        let mut before = ops;
+        let mut during = before.split_off(pick_up);
+        let after = during.split_off(drop - pick_up);
+
+        check_ops_around_a_drop(&mut layout, [Op::AddOutput(1)]);
+        check_ops_around_a_drop(&mut layout, before);
+        check_ops_around_a_drop(&mut layout, [Op::AddWindow { params }]);
+
+        // Pick the window up on whatever output it ended up on, if any.
+        let output_idx = layout
+            .windows()
+            .find(|(_, win)| *win.id() == window)
+            .and_then(|(mon, _)| mon)
+            .and_then(|mon| mon.output_name().strip_prefix("output")?.parse().ok());
+        if let Some(output_idx) = output_idx {
+            check_ops_around_a_drop(
+                &mut layout,
+                [
+                    Op::CompleteAnimations,
+                    Op::InteractiveMoveBegin {
+                        window,
+                        output_idx,
+                        px: 0.,
+                        py: 0.,
+                    },
+                    Op::InteractiveMoveUpdate {
+                        window,
+                        dx: 1000.,
+                        dy: 1000.,
+                        output_idx,
+                        px,
+                        py,
+                    },
+                ],
+            );
+        }
+
+        check_ops_around_a_drop(&mut layout, during);
+        check_ops_around_a_drop(&mut layout, [Op::InteractiveMoveEndMinimizing { window }]);
+        check_ops_around_a_drop(&mut layout, after);
+        check_ops_around_a_drop(&mut layout, (1..=5).map(Op::RestoreWindow));
+        prop_assert!(layout.minimized_windows().next().is_none());
+    }
+}
+
+/// [`check_ops_on_layout`], stepping over one state that `verify_invariants` rejects for a reason
+/// unrelated to the drop.
+///
+/// `verify_invariants` expects a tiled window in a move to be ghosted, which this fork no longer
+/// does. A window switched to floating and back mid-move is fading to opaque, and that trips the
+/// check. The fade is finished here before checking.
+#[track_caller]
+fn check_ops_around_a_drop(layout: &mut Layout<TestWindow>, ops: impl IntoIterator<Item = Op>) {
+    for op in ops {
+        op.apply(layout);
+
+        let tiled_move_is_fading = matches!(
+            &layout.interactive_move,
+            Some(InteractiveMoveState::Moving(move_))
+                if !move_.is_floating && move_.tile.alpha_animation.is_some()
+        );
+        if tiled_move_is_fading {
+            Op::CompleteAnimations.apply(layout);
+        }
+
+        layout.verify_invariants();
     }
 }
 

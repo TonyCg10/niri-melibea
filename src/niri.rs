@@ -340,6 +340,11 @@ pub struct Niri {
     pub layer_shell_on_demand_focus: Option<LayerSurface>,
     /// When focus-follows-mouse last focused a window, for its cooldown.
     pub focus_follows_mouse_last: Option<Duration>,
+    /// Id of the window whose interactive move last ended by minimizing it in the drop zone.
+    ///
+    /// Set when such a drop happens and never otherwise, so a move that ended while this does not
+    /// name its window ended normally. Whoever reports the end of moves reads and clears it.
+    pub interactive_move_minimized_window: Option<u64>,
     pub idle_inhibiting_surfaces: HashSet<WlSurface>,
     pub is_fdo_idle_inhibited: Arc<AtomicBool>,
     pub keyboard_shortcuts_inhibiting_surfaces: HashMap<WlSurface, KeyboardShortcutsInhibitor>,
@@ -849,6 +854,7 @@ impl State {
         self.niri.refresh_window_rules();
         self.refresh_ipc_outputs();
         self.ipc_refresh_layout();
+        self.ipc_refresh_interactive_move();
         self.ipc_refresh_keyboard_layout_index();
 
         // Needs to be called after updating the keyboard focus.
@@ -2622,6 +2628,7 @@ impl Niri {
             focused_window: None,
             layer_shell_on_demand_focus: None,
             focus_follows_mouse_last: None,
+            interactive_move_minimized_window: None,
             idle_inhibiting_surfaces: HashSet::new(),
             is_fdo_idle_inhibited: Arc::new(AtomicBool::new(false)),
             keyboard_shortcuts_inhibiting_surfaces: HashMap::new(),

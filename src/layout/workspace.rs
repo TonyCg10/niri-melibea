@@ -1928,6 +1928,7 @@ impl<W: LayoutElement> Workspace<W> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn start_close_animation_for_tile(
         &mut self,
         renderer: &mut GlesRenderer,
@@ -1935,10 +1936,17 @@ impl<W: LayoutElement> Workspace<W> {
         tile_size: Size<f64, Logical>,
         tile_pos: Point<f64, Logical>,
         travel_to: Option<Rectangle<f64, Logical>>,
+        start_scale: f64,
         blocker: TransactionBlocker,
     ) {
         self.floating.start_close_animation_for_tile(
-            renderer, snapshot, tile_size, tile_pos, travel_to, blocker,
+            renderer,
+            snapshot,
+            tile_size,
+            tile_pos,
+            travel_to,
+            start_scale,
+            blocker,
         );
     }
 
