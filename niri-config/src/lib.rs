@@ -512,6 +512,7 @@ impl Config {
         Self::parse(path, &contents).map_config_res(|res| {
             let config = res.context("error parsing")?;
             debug!("loaded config from {path:?}");
+            config.warn_half_set_falloff();
             Ok(config)
         })
     }
@@ -553,6 +554,19 @@ impl Config {
             });
 
         ConfigParseResult { config, includes }
+    }
+
+    /// Warns about rules that set only one of `falloff-inner` and `falloff-outer`.
+    ///
+    /// Called once per config load. Rendering ignores the falloff in this case.
+    fn warn_half_set_falloff(&self) {
+        let layer = self.layer_rules.iter().map(|r| &r.background_effect);
+        let window = self.window_rules.iter().map(|r| &r.background_effect);
+        if layer.chain(window).any(|e| e.falloff_half_set()) {
+            warn!(
+                "background-effect: falloff-inner and falloff-outer must be set together; ignoring"
+            );
+        }
     }
 
     pub fn parse_mem(text: &str) -> Result<Self, ConfigIncludeError> {
@@ -979,6 +993,8 @@ mod tests {
                     xray false
                     passes 2
                     offset 5
+                    falloff-inner 94
+                    falloff-outer 156
                 }
             }
 
@@ -2029,6 +2045,8 @@ mod tests {
                         saturation: None,
                         passes: None,
                         offset: None,
+                        falloff_inner: None,
+                        falloff_outer: None,
                     },
                     popups: PopupsRule {
                         opacity: None,
@@ -2040,6 +2058,8 @@ mod tests {
                             saturation: None,
                             passes: None,
                             offset: None,
+                            falloff_inner: None,
+                            falloff_outer: None,
                         },
                     },
                 },
@@ -2094,6 +2114,16 @@ mod tests {
                                 5.0,
                             ),
                         ),
+                        falloff_inner: Some(
+                            FloatOrInt(
+                                94.0,
+                            ),
+                        ),
+                        falloff_outer: Some(
+                            FloatOrInt(
+                                156.0,
+                            ),
+                        ),
                     },
                     popups: PopupsRule {
                         opacity: None,
@@ -2105,6 +2135,8 @@ mod tests {
                             saturation: None,
                             passes: None,
                             offset: None,
+                            falloff_inner: None,
+                            falloff_outer: None,
                         },
                     },
                 },

@@ -1069,6 +1069,17 @@ pub struct BackgroundEffectRule {
     pub passes: Option<u8>,
     #[knuffel(child, unwrap(argument))]
     pub offset: Option<FloatOrInt<0, 100>>,
+    #[knuffel(child, unwrap(argument))]
+    pub falloff_inner: Option<FloatOrInt<0, 65535>>,
+    #[knuffel(child, unwrap(argument))]
+    pub falloff_outer: Option<FloatOrInt<0, 65535>>,
+}
+
+impl BackgroundEffectRule {
+    /// Whether exactly one of `falloff-inner` and `falloff-outer` is set.
+    pub fn falloff_half_set(&self) -> bool {
+        self.falloff_inner.is_some() != self.falloff_outer.is_some()
+    }
 }
 
 /// Resolved background effect rule.
@@ -1098,6 +1109,20 @@ pub struct BackgroundEffect {
     /// - `Some(x)`: override for surfaces matching this rule
     pub passes: Option<u8>,
     pub offset: Option<f64>,
+
+    /// Radial falloff of the effect from the bottom-left corner of its clip geometry, in
+    /// logical pixels: fully visible up to `falloff_inner`, gone at `falloff_outer`.
+    ///
+    /// Only active when both are set.
+    pub falloff_inner: Option<f64>,
+    pub falloff_outer: Option<f64>,
+}
+
+impl BackgroundEffect {
+    /// Returns `(inner, outer)` when both falloff radii are set.
+    pub fn falloff(&self) -> Option<(f64, f64)> {
+        Some((self.falloff_inner?, self.falloff_outer?))
+    }
 }
 
 impl MergeWith<BackgroundEffectRule> for BackgroundEffect {
@@ -1115,6 +1140,14 @@ impl MergeWith<BackgroundEffectRule> for BackgroundEffect {
         if let Some(x) = part.offset {
             self.offset = Some(x.0);
         }
+
+        if let Some(x) = part.falloff_inner {
+            self.falloff_inner = Some(x.0);
+        }
+
+        if let Some(x) = part.falloff_outer {
+            self.falloff_outer = Some(x.0);
+        }
     }
 }
 
@@ -1124,6 +1157,17 @@ mod tests {
 
     use super::*;
     use crate::Config;
+
+    #[test]
+    fn falloff_needs_both_fields() {
+        let mut e = BackgroundEffect {
+            falloff_inner: Some(94.),
+            ..Default::default()
+        };
+        assert_eq!(e.falloff(), None);
+        e.falloff_outer = Some(156.);
+        assert_eq!(e.falloff(), Some((94., 156.)));
+    }
 
     #[test]
     fn parse_gradient_interpolation() {
