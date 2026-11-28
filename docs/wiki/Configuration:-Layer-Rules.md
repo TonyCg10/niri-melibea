@@ -238,7 +238,7 @@ Override the background effect options for this surface.
 - `blur`: set to `true` to enable blur behind this surface, or `false` to force-disable it.
 - `noise`: amount of pixel noise added to the background (helps with color banding from blur).
 - `saturation`: color saturation of the background (`0` is desaturated, `1` is normal, `2` is 200% saturation).
-- `window-shadows`: Melibea fork. Set to `false` to not draw window shadows under this surface's blur region, so the blur does not see them. `true` or absent: shadows are drawn as usual. Only tile shadows are cut, not the layer's own `shadow {}`.
+- `window-shadows`: Melibea fork. Set to `false` to not draw window shadows under this surface's blur region, so the blur does not see them. `true` or absent: shadows are drawn as usual. Only tile shadows are cut, not the layer's own `shadow {}`. It applies to a layer drawn above the windows (overlay, and top unless a fullscreen window covers it) with blur not forced off, and through `popups` to the pop-ups of any layer; the region is clipped to the surface.
 - `specular-top`, `specular-bottom`: Melibea fork. Opacity (`0` to `1`) of a white edge light on the top-facing and bottom-facing edges of the blur region. Absent or `0`: no light. Works on layer surfaces and, through `popups`, on their pop-ups. Window rules parse these options and ignore them.
 
 See the [window effects page](./Window-Effects.md) for an overview of background effects.

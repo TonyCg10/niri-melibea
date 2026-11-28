@@ -4328,17 +4328,19 @@ impl Niri {
             }
         };
 
-        // Only layers drawn above the windows: a hole under anything else would show.
+        // A layer's own glass counts only when it is drawn above the windows: a hole under
+        // anything else would show. Pop-ups of every layer are drawn above them.
         let above_top = self
             .layout
             .monitor_for_output(output)
             .is_some_and(|mon| mon.render_above_top_layer());
-        let top = (!above_top).then(|| layer_map.layers_on(Layer::Top));
-        let layers = layer_map
-            .layers_on(Layer::Overlay)
-            .chain(top.into_iter().flatten());
 
-        for surface in layers {
+        for surface in layer_map.layers() {
+            let above_windows = match surface.layer() {
+                Layer::Overlay => true,
+                Layer::Top => !above_top,
+                Layer::Bottom | Layer::Background => false,
+            };
             let Some(mapped) = self.mapped_layer_surfaces.get(surface) else {
                 continue;
             };
@@ -4350,7 +4352,7 @@ impl Niri {
             let cuts = |effect: &niri_config::BackgroundEffect| {
                 effect.window_shadows == Some(false) && effect.blur != Some(false)
             };
-            if cuts(&rules.background_effect) {
+            if above_windows && cuts(&rules.background_effect) {
                 add(surface.wl_surface(), loc);
             }
             if cuts(&rules.popups.background_effect) {

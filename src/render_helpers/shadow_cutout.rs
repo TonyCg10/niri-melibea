@@ -96,12 +96,13 @@ mod tests {
 
     #[test]
     fn cutout_rects_stay_adjacent_at_fractional_scale() {
+        // 1 px bands at 1.5: every other edge falls on a half pixel, and rounding a band's
+        // position and size apart would open gaps.
         let bands: Vec<Rectangle<i32, Logical>> = (0..20)
-            .map(|i| Rectangle::new((0, i * 2).into(), (10, 2).into()))
+            .map(|i| Rectangle::new((0, i).into(), (10, 1).into()))
             .collect();
         let mut out = Vec::new();
-        // An odd offset puts every other edge on a half pixel, so rounding really happens.
-        push_rects(&mut out, &bands, Point::from((0.0, 7.0)), 1.5);
+        push_rects(&mut out, &bands, Point::from((0.0, 8.0)), 1.5);
         assert_eq!(out.len(), 20);
         for pair in out.windows(2) {
             assert_eq!(pair[0].loc.y + pair[0].size.h, pair[1].loc.y);
