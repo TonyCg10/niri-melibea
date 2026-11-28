@@ -137,7 +137,7 @@ mod tests {
     }
 
     #[test]
-    fn pull_scale_shrinks_to_sixty_percent_of_the_tile_at_full_pull() {
+    fn pull_scale_shrinks_the_tile_to_forty_percent_at_full_pull() {
         assert_close(pull_scale(0.), 1.);
         assert_close(pull_scale(1.), 0.4);
     }

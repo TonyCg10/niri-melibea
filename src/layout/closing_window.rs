@@ -15,11 +15,9 @@ use smithay::utils::{Logical, Point, Rectangle, Scale, Size, Transform};
 use smithay::wayland::compositor::{Blocker, BlockerState};
 
 use crate::animation::Animation;
-use crate::layout::travel::{
-    travel_blur_mix, travel_cross_fade, travel_frame, TRAVEL_BLUR_OFFSET, TRAVEL_BLUR_PASSES,
-};
+use crate::layout::travel::{travel_blur_mix, travel_cross_fade, travel_frame, TRAVEL_BLUR};
 use crate::niri_render_elements;
-use crate::render_helpers::blur::{blur_with_margin, BlurOptions, BlurredPicture};
+use crate::render_helpers::blur::{blur_with_margin, BlurredPicture};
 use crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement;
 use crate::render_helpers::shader_element::ShaderRenderElement;
 use crate::render_helpers::shaders::{mat3_uniform, ProgramType, Shaders};
@@ -467,12 +465,7 @@ fn blur_travel_picture(
         Kind::Unspecified,
     );
     let elem = PrimaryGpuTextureRenderElement(elem);
-    let options = BlurOptions {
-        passes: TRAVEL_BLUR_PASSES,
-        offset: TRAVEL_BLUR_OFFSET,
-    };
-
-    match blur_with_margin(renderer, &elem, scale, options) {
+    match blur_with_margin(renderer, &elem, scale, TRAVEL_BLUR) {
         Ok(blurred) => blurred.map(|(blurred, loc)| (blurred, offset + loc)),
         Err(err) => {
             warn!("error blurring a travelling window, drawing it sharp: {err:?}");

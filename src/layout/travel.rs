@@ -3,6 +3,8 @@
 use niri_config::animations::{Curve, EasingParams, Kind};
 use smithay::utils::{Logical, Point};
 
+use crate::render_helpers::blur::BlurOptions;
+
 /// How long an anchored travel lasts.
 pub const TRAVEL_MS: u32 = 450;
 
@@ -65,10 +67,10 @@ pub fn travel_frame(
     (travel_point(window, anchor, p), factor)
 }
 
-/// Dual-Kawase passes of the blurred picture a travelling window cross-fades into.
+/// Dual-Kawase strength of the blurred picture a travelling window cross-fades into.
 ///
-/// The two blur constants are the only knobs; nothing else depends on their values, and the
-/// transparent margin around the blurred picture follows from them.
+/// Nothing else depends on these two values; the transparent margin around the blurred picture
+/// follows from them.
 ///
 /// The picture is blurred once, at full size and output scale, before the travel shrinks it.
 /// Half-way along, a 1000 px wide window bound for a 40 px anchor is drawn at about half size and
@@ -78,10 +80,13 @@ pub fn travel_frame(
 /// at σ ≈ 19 px and at offset 4 at σ ≈ 25 px, so offset 3.5 gives σ ≈ 22 px. Three passes cost
 /// six draws over at most the picture's size, once per anchored minimize or restore. At an output
 /// scale of 2 the same texture-space blur reads as half as much in logical px.
-pub const TRAVEL_BLUR_PASSES: u8 = 3;
-
-/// Dual-Kawase offset of the blurred travel picture; see [`TRAVEL_BLUR_PASSES`].
-pub const TRAVEL_BLUR_OFFSET: f64 = 3.5;
+///
+/// Kept after slow-motion captures in a nested niri (scale 1.5, 2026-11-28): the blurred picture
+/// fades out softly past the window's edge and shows no clamped edge.
+pub const TRAVEL_BLUR: BlurOptions = BlurOptions {
+    passes: 3,
+    offset: 3.5,
+};
 
 /// How much of the blurred picture a travelling window shows at `p_toward_anchor`: none at the
 /// window end, all of it at the anchor end, linearly in between.

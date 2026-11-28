@@ -12,12 +12,10 @@ use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture, Uniform};
 use smithay::backend::renderer::{ContextId, Renderer as _, Texture};
 use smithay::utils::{Logical, Point, Rectangle, Scale, Size};
 
-use super::travel::{
-    travel_blur_mix, travel_cross_fade, travel_point, TRAVEL_BLUR_OFFSET, TRAVEL_BLUR_PASSES,
-};
+use super::travel::{travel_blur_mix, travel_cross_fade, travel_point, TRAVEL_BLUR};
 use crate::animation::Animation;
 use crate::niri_render_elements;
-use crate::render_helpers::blur::{blur_with_margin, BlurOptions};
+use crate::render_helpers::blur::blur_with_margin;
 use crate::render_helpers::offscreen::{OffscreenBuffer, OffscreenData, OffscreenRenderElement};
 use crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement;
 use crate::render_helpers::shader_element::ShaderRenderElement;
@@ -288,12 +286,7 @@ fn blur_frame(
     scale: Scale<f64>,
 ) -> TravelBlur {
     let elem = frame.clone().with_offset(Point::new(0., 0.)).with_alpha(1.);
-    let options = BlurOptions {
-        passes: TRAVEL_BLUR_PASSES,
-        offset: TRAVEL_BLUR_OFFSET,
-    };
-
-    match blur_with_margin(renderer, &elem, scale, options) {
+    match blur_with_margin(renderer, &elem, scale, TRAVEL_BLUR) {
         Ok(Some((buffer, loc))) => TravelBlur::Kept {
             buffer,
             renderer_context_id: renderer.context_id(),

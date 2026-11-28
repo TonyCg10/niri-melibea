@@ -353,7 +353,7 @@ impl Blur {
 /// samples `offset` pixels of level `i` away, plus one. Summed over the passes this is
 /// `1.5 * (offset + 1) * (2^(passes + 1) - 2)`.
 pub fn blur_reach(options: BlurOptions) -> i32 {
-    let passes = i32::from(options.passes.clamp(1, 31).min(20));
+    let passes = i32::from(options.passes.clamp(1, 20));
     let reach = 1.5 * (options.offset.max(0.) + 1.) * f64::from((1 << (passes + 1)) - 2);
     reach.ceil() as i32
 }
