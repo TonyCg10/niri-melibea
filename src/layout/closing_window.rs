@@ -15,6 +15,7 @@ use smithay::utils::{Logical, Point, Rectangle, Scale, Size, Transform};
 use smithay::wayland::compositor::{Blocker, BlockerState};
 
 use crate::animation::Animation;
+use crate::layout::travel::travel_frame;
 use crate::niri_render_elements;
 use crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement;
 use crate::render_helpers::shader_element::ShaderRenderElement;
@@ -62,6 +63,10 @@ pub struct ClosingWindow {
     /// compositor-local trajectory toward a shell-owned bubble rectangle.
     travel_to: Option<Rectangle<f64, Logical>>,
 
+    /// The scale the picture starts a travel at: 1, or what the drop zone's pull shrank the tile
+    /// to. Its opacity needs no counterpart, since the snapshot was drawn with the pull's alpha.
+    start_scale: f64,
+
     /// The closing animation.
     anim_state: AnimationState,
 
@@ -108,6 +113,7 @@ impl ClosingWindow {
         geo_size: Size<f64, Logical>,
         pos: Point<f64, Logical>,
         travel_to: Option<Rectangle<f64, Logical>>,
+        start_scale: f64,
         blocker: TransactionBlocker,
         anim: Animation,
     ) -> anyhow::Result<Self> {
@@ -158,6 +164,7 @@ impl ClosingWindow {
             geo_size,
             pos,
             travel_to,
+            start_scale,
             buffer_offset,
             buffer_with_blocked_out_bg_offset,
             blocked_out_buffer_offset,
@@ -337,15 +344,14 @@ impl ClosingWindow {
         let start_center = start + center;
         let end_center = target.loc + target.size.to_point().downscale(2.);
 
-        let current_center = start_center + (end_center - start_center).upscale(progress);
-
         // A single factor keeps the aspect ratio intact; the smaller ratio guarantees the window
         // fits inside the bubble rather than overflowing it at the end of the travel.
         let shrink = f64::min(
             target.size.w / self.geo_size.w,
             target.size.h / self.geo_size.h,
         );
-        let factor = (1. + (shrink - 1.) * progress).max(0.);
+        let (current_center, factor) =
+            travel_frame(start_center, end_center, self.start_scale, shrink, progress);
 
         let elem = TextureRenderElement::from_texture_buffer(
             buffer.clone(),

@@ -87,6 +87,7 @@ pub mod scrolling;
 pub mod shadow;
 pub mod tab_indicator;
 pub mod tile;
+pub mod travel;
 pub mod window_transition;
 pub mod workspace;
 
@@ -5634,10 +5635,13 @@ impl<W: LayoutElement> Layout<W> {
         let _span = tracy_client::span!("Layout::store_unmap_snapshot");
 
         let zoom = self.overview_zoom();
+        // The moved tile is drawn at the drop zone's pull scale too. Read it before the move is
+        // borrowed.
+        let move_zoom = self.interactive_move_zoom();
 
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if move_.tile.window().id() == window {
-                let pos_within_output = move_.tile_render_location(zoom);
+                let pos_within_output = move_.tile_render_location(move_zoom);
 
                 // Computation matches update_render_elements().
                 let view_rect =
@@ -5649,7 +5653,7 @@ impl<W: LayoutElement> Layout<W> {
                     renderer,
                     xray,
                     xray_has_blocked_out_layers,
-                    XrayPos::new(pos_within_output, zoom),
+                    XrayPos::new(pos_within_output, move_zoom),
                 );
                 return;
             }
@@ -5728,15 +5732,30 @@ impl<W: LayoutElement> Layout<W> {
     ) {
         let _span = tracy_client::span!("Layout::start_close_animation_for_window");
 
-        let zoom = self.overview_zoom();
+        // The moved tile is drawn shrunk by the drop zone's pull: the picture starts at that
+        // size, where it is drawn. Its opacity is already in the snapshot, which `Tile::render`
+        // draws with the pull's alpha. Read both before the move is borrowed.
+        //
+        // An ordinary close keeps its picture where and how it always was.
+        let (move_zoom, pull_scale) = if travel_to.is_some() {
+            (
+                self.interactive_move_zoom(),
+                drop_zone::pull_scale(self.interactive_move_pull()),
+            )
+        } else {
+            (self.overview_zoom(), 1.)
+        };
 
         if let Some(InteractiveMoveState::Moving(move_)) = &mut self.interactive_move {
             if move_.tile.window().id() == window {
                 let Some(snapshot) = move_.tile.take_unmap_snapshot() else {
                     return;
                 };
-                let tile_pos = move_.tile_render_location(zoom);
                 let tile_size = move_.tile.tile_size();
+                // The tile is drawn scaled about its top-left corner, the picture about its
+                // centre: move the unscaled slot so that both put the picture in the same place.
+                let tile_pos = move_.tile_render_location(move_zoom)
+                    - tile_size.to_point().downscale(2.).upscale(1. - pull_scale);
 
                 let output = move_.output.clone();
                 let pointer_pos_within_output = move_.pointer_pos_within_output;
@@ -5755,7 +5774,7 @@ impl<W: LayoutElement> Layout<W> {
 
                 let tile_pos = tile_pos - ws_geo.loc;
                 ws.start_close_animation_for_tile(
-                    renderer, snapshot, tile_size, tile_pos, travel_to, blocker,
+                    renderer, snapshot, tile_size, tile_pos, travel_to, pull_scale, blocker,
                 );
                 return;
             }
