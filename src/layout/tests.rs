@@ -4763,3 +4763,63 @@ fn shrunk_tile_lets_the_window_beneath_take_its_margin() {
     // where it is, at full size.
     assert_eq!(under((10., 20.)), Some((1, (10., 20.))));
 }
+
+#[test]
+fn visible_extent_is_measured_at_the_target_view_position() {
+    let column = |id, width| Op::AddWindow {
+        params: TestWindowParams {
+            bbox: Rectangle::from_size(Size::from((width, 720))),
+            ..TestWindowParams::new(id)
+        },
+    };
+    let options = Options {
+        layout: niri_config::Layout {
+            gaps: 0.,
+            default_column_width: None,
+            center_focused_column: CenterFocusedColumn::Always,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    // Columns of 800, 640 and 1280 on a 1280 wide output, with the middle one centered.
+    let mut layout = check_ops_with_options(
+        options,
+        [
+            Op::AddOutput(1),
+            column(1, 800),
+            column(2, 640),
+            column(3, 1280),
+            Op::FocusColumnLeft,
+            Op::CompleteAnimations,
+        ],
+    );
+    let visible = |layout: &Layout<TestWindow>| [1, 2, 3].map(|id| layout.visible_extent(&id));
+    assert_eq!(visible(&layout), [320., 640., 320.]);
+
+    // The view has not moved yet, but the answer is already about where it is going.
+    check_ops_on_layout(&mut layout, [Op::FocusColumnLeft]);
+    assert_eq!(visible(&layout), [720., 240., 0.]);
+}
+
+#[test]
+fn visible_extent_of_a_floating_window_hanging_off_the_output() {
+    let layout = check_ops([
+        Op::AddOutput(1),
+        Op::AddWindow {
+            params: TestWindowParams {
+                is_floating: true,
+                ..TestWindowParams::new(1)
+            },
+        },
+        Op::MoveFloatingWindow {
+            id: Some(1),
+            x: PositionChange::SetFixed(-50.),
+            y: PositionChange::SetFixed(0.),
+            animate: false,
+        },
+    ]);
+
+    // 100 wide, half of it past the left edge: a 50 wide strip, however tall.
+    assert_eq!(layout.visible_extent(&1), 50.);
+}

@@ -356,6 +356,23 @@ input {
 }
 ```
 
+<sup>Since: next release (melibea)</sup> You can optionally set `min-visible-px`.
+Then, focus-follows-mouse only focuses a window if the part of it on screen is at least that many logical pixels on its shorter side.
+A strip of a wide window peeking in from the edge counts by its width, so it works the same for narrow and wide windows.
+The visible part is measured where the view is heading, without counting the scroll that focusing the window would cause.
+When `max-scroll-amount` is set too, both have to allow the focus.
+
+You can also set `cooldown-ms`.
+After focus-follows-mouse focuses a window, it ignores the pointer for that many milliseconds.
+Focusing a window can scroll the view and leave the pointer over the next window; the pause stops that from chaining to the end of the row.
+
+```kdl
+input {
+    // Focus only windows showing at least 150 px, and wait half a second between changes.
+    focus-follows-mouse min-visible-px=150 cooldown-ms=500
+}
+```
+
 #### `workspace-auto-back-and-forth`
 
 Normally, switching to the same workspace by index twice will do nothing (since you're already on that workspace).

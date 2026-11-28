@@ -337,6 +337,8 @@ pub struct Niri {
     /// `keyboard_focus` is `Layout { surface: None }`, so that it still counts as focused.
     pub focused_window: Option<WlSurface>,
     pub layer_shell_on_demand_focus: Option<LayerSurface>,
+    /// When focus-follows-mouse last focused a window, for its cooldown.
+    pub focus_follows_mouse_last: Option<Duration>,
     pub idle_inhibiting_surfaces: HashSet<WlSurface>,
     pub is_fdo_idle_inhibited: Arc<AtomicBool>,
     pub keyboard_shortcuts_inhibiting_surfaces: HashMap<WlSurface, KeyboardShortcutsInhibitor>,
@@ -2618,6 +2620,7 @@ impl Niri {
             keyboard_focus: KeyboardFocus::Layout { surface: None },
             focused_window: None,
             layer_shell_on_demand_focus: None,
+            focus_follows_mouse_last: None,
             idle_inhibiting_surfaces: HashSet::new(),
             is_fdo_idle_inhibited: Arc::new(AtomicBool::new(false)),
             keyboard_shortcuts_inhibiting_surfaces: HashMap::new(),
@@ -6352,6 +6355,23 @@ impl Niri {
                         return;
                     }
                 }
+
+                if let Some(min) = ffm.min_visible_px {
+                    if self.layout.visible_extent(window) < f64::from(min) {
+                        return;
+                    }
+                }
+
+                // Focusing a window moves the view, which can leave the pointer over the next
+                // window and chain focus changes to the end of the row; a pause after each
+                // change breaks the chain.
+                let now = get_monotonic_time();
+                if let (Some(ms), Some(last)) = (ffm.cooldown_ms, self.focus_follows_mouse_last) {
+                    if now.saturating_sub(last) < Duration::from_millis(u64::from(ms)) {
+                        return;
+                    }
+                }
+                self.focus_follows_mouse_last = Some(now);
 
                 self.layout.activate_window_without_raising(window);
                 self.layer_shell_on_demand_focus = None;

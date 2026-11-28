@@ -2025,6 +2025,14 @@ impl<W: LayoutElement> Workspace<W> {
         self.scrolling.scroll_amount_to_activate(window)
     }
 
+    pub fn visible_extent(&self, window: &W::Id) -> f64 {
+        if self.floating.has_window(window) {
+            return self.floating.visible_extent(window);
+        }
+
+        self.scrolling.visible_extent(window)
+    }
+
     pub fn is_urgent(&self) -> bool {
         self.windows().any(|win| win.is_urgent())
     }

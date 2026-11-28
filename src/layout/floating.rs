@@ -13,7 +13,8 @@ use super::scrolling::ColumnWidth;
 use super::tile::{Tile, TileRenderElement, TileRenderSnapshot};
 use super::workspace::{InteractiveResize, ResolvedSize};
 use super::{
-    ConfigureIntent, InteractiveResizeData, LayoutElement, Options, RemovedTile, SizeFrac,
+    visible_extent, ConfigureIntent, InteractiveResizeData, LayoutElement, Options, RemovedTile,
+    SizeFrac,
 };
 use crate::animation::{Animation, Clock};
 use crate::niri_render_elements;
@@ -307,6 +308,16 @@ impl<W: LayoutElement> FloatingSpace<W> {
             let pos = pos.to_physical_precise_round(scale).to_logical(scale);
             (tile, pos)
         })
+    }
+
+    /// The shorter side of the part of the window's tile that is inside the output.
+    pub fn visible_extent(&self, window: &W::Id) -> f64 {
+        let (tile, pos) = self
+            .tiles_with_offsets()
+            .find(|(tile, _)| tile.window().id() == window)
+            .unwrap();
+
+        visible_extent(Rectangle::new(pos, tile.tile_size()), self.view_size)
     }
 
     pub fn tiles_with_render_positions_mut(

@@ -796,7 +796,7 @@ mod tests {
                 disable-power-key-handling
 
                 warp-mouse-to-focus
-                focus-follows-mouse
+                focus-follows-mouse min-visible-px=150 cooldown-ms=500
                 workspace-auto-back-and-forth
 
                 mod-key "Mod5"
@@ -1203,6 +1203,12 @@ mod tests {
                 focus_follows_mouse: Some(
                     FocusFollowsMouse {
                         max_scroll_amount: None,
+                        min_visible_px: Some(
+                            150,
+                        ),
+                        cooldown_ms: Some(
+                            500,
+                        ),
                     },
                 ),
                 workspace_auto_back_and_forth: true,

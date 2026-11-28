@@ -1923,6 +1923,22 @@ impl<W: LayoutElement> Layout<W> {
         0.
     }
 
+    /// The shorter side, in logical pixels, of the part of the window inside its output, for
+    /// focus-follows-mouse.
+    ///
+    /// A window outside every workspace, such as one being dragged, counts as fully visible.
+    pub fn visible_extent(&self, window: &W::Id) -> f64 {
+        for mon in self.monitors() {
+            for ws in &mon.workspaces {
+                if ws.has_window(window) {
+                    return ws.visible_extent(window);
+                }
+            }
+        }
+
+        f64::INFINITY
+    }
+
     pub fn should_trigger_focus_follows_mouse_on(&self, window: &W::Id) -> bool {
         // During an animation, it's easy to trigger focus-follows-mouse on the previous workspace,
         // especially when clicking to switch workspace on a bar of some kind. This cancels the
@@ -5626,6 +5642,15 @@ impl<W: LayoutElement> Default for MonitorSet<W> {
     fn default() -> Self {
         Self::NoOutputs { workspaces: vec![] }
     }
+}
+
+/// The shorter side of the part of `tile` that lies inside a view of `view_size` at the origin.
+///
+/// A strip along the edge of the view counts by its narrow side, whichever edge it is on.
+fn visible_extent(tile: Rectangle<f64, Logical>, view_size: Size<f64, Logical>) -> f64 {
+    Rectangle::from_size(view_size)
+        .intersection(tile)
+        .map_or(0., |visible| f64::min(visible.size.w, visible.size.h))
 }
 
 fn compute_overview_zoom(options: &Options, overview_progress: Option<f64>) -> f64 {

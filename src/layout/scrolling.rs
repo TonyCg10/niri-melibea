@@ -15,7 +15,10 @@ use super::monitor::InsertPosition;
 use super::tab_indicator::{TabIndicator, TabIndicatorRenderElement, TabInfo};
 use super::tile::{Tile, TileRenderElement, TileRenderSnapshot};
 use super::workspace::{InteractiveResize, ResolvedSize};
-use super::{ConfigureIntent, HitType, InteractiveResizeData, LayoutElement, Options, RemovedTile};
+use super::{
+    visible_extent, ConfigureIntent, HitType, InteractiveResizeData, LayoutElement, Options,
+    RemovedTile,
+};
 use crate::animation::{Animation, Clock};
 use crate::input::swipe_tracker::SwipeTracker;
 use crate::layout::SizingMode;
@@ -1430,6 +1433,21 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         let from_view_offset = target_x - new_col_x;
 
         (from_view_offset - new_view_offset).abs() / self.working_area.size.w
+    }
+
+    /// The shorter side of the part of the window's tile that is inside the output, once the
+    /// view gets to where it is currently heading.
+    pub fn visible_extent(&self, window: &W::Id) -> f64 {
+        let (col_x, tile, tile_off) = zip(&self.columns, self.column_xs(self.data.iter().copied()))
+            .find_map(|(col, col_x)| {
+                col.tiles()
+                    .find(|(tile, _)| tile.window().id() == window)
+                    .map(|(tile, tile_off)| (col_x, tile, tile_off))
+            })
+            .unwrap();
+
+        let pos = Point::from((col_x - self.target_view_pos(), 0.)) + tile_off;
+        visible_extent(Rectangle::new(pos, tile.tile_size()), self.view_size)
     }
 
     pub fn activate_window(&mut self, window: &W::Id) -> bool {
