@@ -58,12 +58,13 @@ impl Options {
 /// Converts the falloff radii to the `falloff` shader uniform.
 ///
 /// Off is `[0, 0]`. An outer radius of 0 or less is off too. The inner radius is clamped to
-/// `[0, outer - 0.001]` so that `smoothstep()` never divides by zero or sees inverted edges.
+/// just below the outer one so that `smoothstep()` never divides by zero or sees inverted edges.
+/// The margin is relative, so it survives the `f32` conversion and a later scaling of both radii.
 pub(super) fn falloff_uniform(falloff: Option<(f64, f64)>) -> [f32; 2] {
     match falloff {
         Some((inner, outer)) if outer > 0. => {
             let outer = outer as f32;
-            [(inner as f32).min(outer - 0.001).max(0.), outer]
+            [(inner as f32).min(outer * 0.9999).max(0.), outer]
         }
         _ => [0., 0.],
     }
@@ -378,5 +379,7 @@ mod tests {
         let [inner, outer] = falloff_uniform(Some((200., 156.)));
         assert!(inner < outer && outer == 156.);
         assert_eq!(falloff_uniform(Some((10., 0.))), [0., 0.]);
+        let [inner, outer] = falloff_uniform(Some((65535., 65535.)));
+        assert!(inner < outer && outer == 65535.);
     }
 }

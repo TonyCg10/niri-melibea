@@ -962,7 +962,8 @@ Override the background effect options for this window.
 - `falloff-inner`: distance in logical pixels from the bottom-left corner of the window's clip geometry up to which the blur keeps full strength.
 - `falloff-outer`: distance in logical pixels from the same corner where the blur ends. Between the two distances the blur fades out.
 
-Set `falloff-inner` and `falloff-outer` together. With only one of them, niri logs a warning and draws the blur without falloff.
+Set `falloff-inner` and `falloff-outer` together, with `falloff-inner` smaller than `falloff-outer`. With only one of them, niri logs a warning and draws the blur without falloff.
+Use the falloff with `xray false`: the xray effect draws the workspace background and the backdrop as separate layers, and where both show (the overview, a workspace switch) the fade band blends them wrong.
 
 See the [window effects page](./Window-Effects.md) for an overview of background effects.
 
