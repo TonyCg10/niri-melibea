@@ -11,6 +11,7 @@ use smithay::utils::{Logical, Point, Rectangle, Scale, Size};
 use super::focus_ring::{FocusRing, FocusRingRenderElement};
 use super::opening_window::{OpenAnimation, OpeningWindowRenderElement};
 use super::shadow::Shadow;
+use super::travel::travel_config;
 use super::{
     HitType, LayoutElement, LayoutElementRenderElement, LayoutElementRenderSnapshot, Options,
     SizeFrac, RESIZE_ANIMATION_THRESHOLD,
@@ -774,14 +775,14 @@ impl<W: LayoutElement> Tile<W> {
     /// `travel_from` is in the tile's own render space, matching the `location` used when the
     /// open animation renders.
     pub fn start_open_animation_from(&mut self, travel_from: Option<Rectangle<f64, Logical>>) {
+        let config = self.options.animations.window_open.anim;
+        let config = if travel_from.is_some() {
+            travel_config(config)
+        } else {
+            config
+        };
         self.open_animation = Some(OpenAnimation::with_travel(
-            Animation::new(
-                self.clock.clone(),
-                0.,
-                1.,
-                0.,
-                self.options.animations.window_open.anim,
-            ),
+            Animation::new(self.clock.clone(), 0., 1., 0., config),
             travel_from,
         ));
     }

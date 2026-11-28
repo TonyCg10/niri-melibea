@@ -11,6 +11,7 @@ use smithay::backend::renderer::gles::{GlesRenderer, Uniform};
 use smithay::backend::renderer::Texture;
 use smithay::utils::{Logical, Point, Rectangle, Scale, Size};
 
+use super::travel::travel_point;
 use crate::animation::Animation;
 use crate::niri_render_elements;
 use crate::render_helpers::offscreen::{OffscreenBuffer, OffscreenData, OffscreenRenderElement};
@@ -203,7 +204,8 @@ fn travel_transform(
 ) -> (Point<f64, Logical>, f64) {
     let end_center = location + geo_size.to_point().downscale(2.);
     let start_center = from.loc + from.size.to_point().downscale(2.);
-    let current_center = start_center + (end_center - start_center).upscale(progress);
+    // The minimize's curve between the slot and the anchor, walked backwards.
+    let current_center = travel_point(end_center, start_center, 1. - progress);
 
     let grow = f64::min(from.size.w / geo_size.w, from.size.h / geo_size.h);
     let factor = (grow + (render_scale - grow) * progress).max(0.);
@@ -263,5 +265,30 @@ mod tests {
             let shrunk = geo_size.upscale(render_scale);
             assert_close(at(1.), (slot_center, shrunk), render_scale);
         }
+    }
+
+    #[test]
+    fn restore_passes_through_the_point_minimize_does() {
+        let bubble = Rectangle::new(Point::new(1000., 900.), Size::from((40., 40.)));
+        let geo_size = Size::from((800., 400.));
+        let location = Point::new(100., 50.);
+        let slot_center = Point::new(500., 250.);
+        let bubble_center = Point::new(1020., 920.);
+
+        let (c0, _) = travel_transform(bubble, geo_size, location, 0., 1.);
+        assert_abs_diff_eq!(c0.x, bubble_center.x, epsilon = 1e-9);
+        assert_abs_diff_eq!(c0.y, bubble_center.y, epsilon = 1e-9);
+
+        let (c1, _) = travel_transform(bubble, geo_size, location, 1., 1.);
+        assert_abs_diff_eq!(c1.x, slot_center.x, epsilon = 1e-9);
+        assert_abs_diff_eq!(c1.y, slot_center.y, epsilon = 1e-9);
+
+        // Half-way is the same physical point the minimize passes through, not its mirror.
+        let (half, _) = travel_transform(bubble, geo_size, location, 0.5, 1.);
+        let want = travel_point(slot_center, bubble_center, 0.5);
+        assert_abs_diff_eq!(half.x, want.x, epsilon = 1e-9);
+        assert_abs_diff_eq!(half.y, want.y, epsilon = 1e-9);
+        let mirror = travel_point(bubble_center, slot_center, 0.5);
+        assert!((half.x - mirror.x).hypot(half.y - mirror.y) > 100.);
     }
 }
