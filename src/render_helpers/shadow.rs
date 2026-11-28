@@ -13,6 +13,7 @@ use smithay::utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Size, T
 use super::renderer::NiriRenderer;
 use super::shader_element::ShaderRenderElement;
 use super::shaders::{mat3_uniform, ProgramType, Shaders};
+use super::shadow_cutout::{cut_damage, ShadowCutout};
 use crate::backend::tty::{TtyFrame, TtyRenderer, TtyRendererError};
 use crate::render_helpers::renderer::AsGlesFrame as _;
 
@@ -21,6 +22,7 @@ use crate::render_helpers::renderer::AsGlesFrame as _;
 pub struct ShadowRenderElement {
     inner: ShaderRenderElement,
     params: Parameters,
+    cutout: Option<ShadowCutout>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -54,6 +56,7 @@ impl ShadowRenderElement {
         let inner = ShaderRenderElement::empty(ProgramType::Shadow, Kind::Unspecified);
         let mut rv = Self {
             inner,
+            cutout: None,
             params: Parameters {
                 size,
                 geometry,
@@ -74,6 +77,7 @@ impl ShadowRenderElement {
         let inner = ShaderRenderElement::empty(ProgramType::Shadow, Kind::Unspecified);
         Self {
             inner,
+            cutout: None,
             params: Parameters {
                 size: Default::default(),
                 geometry: Default::default(),
@@ -179,6 +183,12 @@ impl ShadowRenderElement {
         self
     }
 
+    /// Where this shadow is not drawn, in output-physical coordinates.
+    pub fn with_cutout(mut self, cutout: Option<ShadowCutout>) -> Self {
+        self.cutout = cutout;
+        self
+    }
+
     pub fn with_alpha(mut self, alpha: f32) -> Self {
         self.inner = self.inner.with_alpha(alpha);
         self
@@ -250,6 +260,13 @@ impl RenderElement<GlesRenderer> for ShadowRenderElement {
         cache: Option<&UserDataMap>,
     ) -> Result<(), GlesError> {
         let _span = tracy_client::span!("ShadowRenderElement::draw");
+        let cut;
+        let damage = if let Some(cutout) = &self.cutout {
+            cut = cut_damage(damage, dst, cutout);
+            &cut[..]
+        } else {
+            damage
+        };
         frame.with_gpu_span(gpu_span_location!("ShadowRenderElement::draw"), |frame| {
             RenderElement::<GlesRenderer>::draw(
                 &self.inner,

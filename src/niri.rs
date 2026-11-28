@@ -127,6 +127,7 @@ use crate::dbus::gnome_shell_introspect::{self, IntrospectToNiri, NiriToIntrospe
 #[cfg(feature = "dbus")]
 use crate::dbus::gnome_shell_screenshot::{NiriToScreenshot, ScreenshotToNiri};
 use crate::frame_clock::FrameClock;
+use crate::handlers::background_effect::get_cached_blur_region;
 use crate::handlers::{configure_lock_surface, XDG_ACTIVATION_TOKEN_TIMEOUT};
 use crate::input::pick_color_grab::PickColorGrab;
 use crate::input::scroll_swipe_gesture::ScrollSwipeGesture;
@@ -155,6 +156,7 @@ use crate::render_helpers::blur::BlurOptions;
 use crate::render_helpers::debug::push_opaque_regions;
 use crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement;
 use crate::render_helpers::renderer::NiriRenderer;
+use crate::render_helpers::shadow_cutout::{self, ShadowCutout};
 use crate::render_helpers::solid_color::{SolidColorBuffer, SolidColorRenderElement};
 use crate::render_helpers::surface::push_elements_from_surface_tree;
 use crate::render_helpers::texture::TextureBuffer;
@@ -4310,9 +4312,42 @@ impl Niri {
         let state = self.output_state.get(output).unwrap();
         ctx.xray = Some(&state.xray);
 
+        // Window shadows are not drawn under layers that ask for it.
+        let _cutout = shadow_cutout::set_current(self.shadow_cutout_for_output(output));
         self.render_inner(ctx, output, include_pointer, push);
 
         self.clear_xray_elements(output);
+    }
+
+    fn shadow_cutout_for_output(&self, output: &Output) -> Option<ShadowCutout> {
+        let scale = output.current_scale().fractional_scale();
+        let layer_map = layer_map_for_output(output);
+        let mut out = Vec::new();
+        let mut add = |surface: &WlSurface, offset: Point<f64, Logical>| {
+            if let Some(rects) = with_states(surface, get_cached_blur_region) {
+                shadow_cutout::push_rects(&mut out, &rects, offset, scale);
+            }
+        };
+        for surface in layer_map.layers() {
+            let Some(mapped) = self.mapped_layer_surfaces.get(surface) else {
+                continue;
+            };
+            let Some(geo) = layer_map.layer_geometry(surface) else {
+                continue;
+            };
+            let rules = mapped.rules();
+            let loc = geo.loc.to_f64();
+            if rules.background_effect.window_shadows == Some(false) {
+                add(surface.wl_surface(), loc);
+            }
+            if rules.popups.background_effect.window_shadows == Some(false) {
+                for (popup, offset) in PopupManager::popups_for_surface(surface.wl_surface()) {
+                    let off = loc + (offset - popup.geometry().loc).to_f64();
+                    add(popup.wl_surface(), off);
+                }
+            }
+        }
+        (!out.is_empty()).then(|| Arc::new(out))
     }
 
     fn render_inner<R: NiriRenderer>(

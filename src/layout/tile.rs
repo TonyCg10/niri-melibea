@@ -28,6 +28,7 @@ use crate::render_helpers::renderer::NiriRenderer;
 use crate::render_helpers::rescale::SeamlessRescaleRenderElement;
 use crate::render_helpers::resize::ResizeRenderElement;
 use crate::render_helpers::shadow::ShadowRenderElement;
+use crate::render_helpers::shadow_cutout;
 use crate::render_helpers::snapshot::RenderSnapshot;
 use crate::render_helpers::solid_color::{SolidColorBuffer, SolidColorRenderElement};
 use crate::render_helpers::suspended::{SuspendedRenderElement, SuspendedSnapshot};
@@ -1576,8 +1577,10 @@ impl<W: LayoutElement> Tile<W> {
         }
 
         if expanded_progress < 1. {
-            self.shadow
-                .render(ctx.renderer, location, &mut |elem| push(elem.into()));
+            let cutout = shadow_cutout::current();
+            self.shadow.render(ctx.renderer, location, &mut |elem| {
+                push(elem.with_cutout(cutout.clone()).into())
+            });
         }
 
         let surface_anim_scale = animated_window_size / window_size;
