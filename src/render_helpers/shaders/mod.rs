@@ -108,6 +108,7 @@ impl Shaders {
                     include_str!("clipped_surface.frag"),
                     include_str!("rounding_alpha.frag"),
                     "\nvec4 postprocess(vec4 color) { return color; }",
+                    "\nfloat niri_effect_mask(vec2 coords, vec2 size) { return 1.0; }",
                 ),
                 &[
                     UniformName::new("niri_scale", UniformType::_1f),
@@ -136,6 +137,7 @@ impl Shaders {
                     UniformName::new("noise", UniformType::_1f),
                     UniformName::new("saturation", UniformType::_1f),
                     UniformName::new("bg_color", UniformType::_4f),
+                    UniformName::new("falloff", UniformType::_2f),
                 ],
             )
             .map_err(|err| {
