@@ -4983,6 +4983,74 @@ fn a_move_below_the_drag_threshold_is_not_in_the_drop_zone() {
 }
 
 #[test]
+fn the_pull_follows_the_pointer_and_is_zero_outside_its_reach() {
+    let mut layout = four_columns_with_drop_zone();
+    assert_eq!(layout.interactive_move_pull(), 0.);
+
+    drag_window(&mut layout, 2, 50., 700.);
+    assert!(layout.interactive_move_pull() > 0.);
+
+    // Far from the corner (the test output is 1280x720), the pull is gone.
+    move_pointer(&mut layout, 2, 600., 100.);
+    assert_eq!(layout.interactive_move_pull(), 0.);
+
+    // Just outside the zone the pull still reaches.
+    move_pointer(&mut layout, 2, 50., 500.);
+    assert!(!layout.interactive_move_in_drop_zone());
+    assert!(layout.interactive_move_pull() > 0.);
+}
+
+#[test]
+fn the_pull_is_zero_while_the_move_is_still_starting() {
+    let mut layout = four_columns_with_drop_zone();
+    check_ops_on_layout(
+        &mut layout,
+        [
+            Op::InteractiveMoveBegin {
+                window: 2,
+                output_idx: 1,
+                px: 50.,
+                py: 700.,
+            },
+            Op::InteractiveMoveUpdate {
+                window: 2,
+                dx: 1.,
+                dy: 1.,
+                output_idx: 1,
+                px: 50.,
+                py: 700.,
+            },
+        ],
+    );
+    assert_eq!(layout.interactive_move_pull(), 0.);
+}
+
+#[test]
+fn the_pull_is_zero_with_the_overview_open_or_a_move_begun_in_it() {
+    let mut layout = four_columns_with_drop_zone();
+    drag_window(&mut layout, 2, 50., 700.);
+    assert!(layout.interactive_move_pull() > 0.);
+
+    check_ops_on_layout(&mut layout, [Op::ToggleOverview]);
+    assert_eq!(layout.interactive_move_pull(), 0.);
+    check_ops_on_layout(&mut layout, [Op::ToggleOverview]);
+
+    let mut layout = four_columns_with_drop_zone();
+    check_ops_on_layout(&mut layout, [Op::ToggleOverview]);
+    drag_window(&mut layout, 2, 50., 700.);
+    assert!(layout.interactive_move_began_in_overview());
+    check_ops_on_layout(&mut layout, [Op::ToggleOverview]);
+    assert_eq!(layout.interactive_move_pull(), 0.);
+}
+
+#[test]
+fn the_pull_is_zero_without_a_configured_zone() {
+    let mut layout = three_columns();
+    drag_window(&mut layout, 2, 10., 710.);
+    assert_eq!(layout.interactive_move_pull(), 0.);
+}
+
+#[test]
 fn without_a_configured_zone_the_corner_is_not_a_drop_zone() {
     let mut layout = three_columns();
     drag_window(&mut layout, 2, 10., 710.);

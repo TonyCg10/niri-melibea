@@ -5174,6 +5174,29 @@ impl<W: LayoutElement> Layout<W> {
         drop_zone::contains(zone, mon.view_size(), pos)
     }
 
+    /// The pull of the drop zone on the moved tile right now, from 0 to 1.
+    ///
+    /// 0 whenever a release would not minimize: no move in `Moving` state, no zone, the overview
+    /// open, or a move that began in the overview. Unlike [`Self::interactive_move_in_drop_zone`]
+    /// it is not gated on the pointer being inside the zone, since it reaches just beyond it.
+    /// Computed from live state, like that method.
+    pub fn interactive_move_pull(&self) -> f64 {
+        let Some(zone) = &self.options.minimize_drop_zone else {
+            return 0.;
+        };
+        if self.overview_open || self.interactive_move_began_in_overview() {
+            return 0.;
+        }
+        let Some((output, pos)) = self.interactive_move_pointer() else {
+            return 0.;
+        };
+        let Some(mon) = self.monitor_for_output(output) else {
+            return 0.;
+        };
+
+        drop_zone::pull(zone, mon.view_size(), pos)
+    }
+
     /// Windows that would leave the visible layout if the move of `window` ended by minimizing.
     ///
     /// The same family as [`Self::minimization_family`], which refuses while a move exists. Empty
