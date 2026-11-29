@@ -198,6 +198,7 @@ impl CompositorHandler for State {
                 // The toplevel remains mapped.
                 self.niri.window_mru_ui.update_window(&self.niri.layout, id);
                 self.niri.layout.update_window(&window, serial);
+                self.window_capture_committed(id);
 
                 // Move the toplevel according to the attach offset.
                 if let Some(delta) = buffer_delta {
@@ -230,11 +231,13 @@ impl CompositorHandler for State {
         if let Some((mapped, output)) = root_window_output {
             let window = mapped.window.clone();
             let output = output.cloned();
+            let id = mapped.id();
             window.on_commit();
             self.niri
                 .window_mru_ui
                 .update_window(&self.niri.layout, mapped.id());
             self.niri.layout.update_window(&window, None);
+            self.window_capture_committed(id);
             if let Some(output) = output {
                 self.niri.queue_redraw(&output);
                 self.niri.queue_redraw_mru_output();

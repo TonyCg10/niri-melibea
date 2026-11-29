@@ -1,13 +1,17 @@
-//! Per-window capture: the protocol state, the rule that says which window may be captured, and the
-//! open capture sessions.
+//! Per-window capture: the protocol state, the rule that says which window may be captured, the
+//! open capture sessions and the pacing of their frames.
+
+use std::time::Instant;
 
 use smithay::reexports::wayland_protocols::ext::foreign_toplevel_list::v1::server::ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1;
+use smithay::reexports::wayland_protocols::ext::image_copy_capture::v1::server::ext_image_copy_capture_frame_v1::FailureReason;
 use smithay::reexports::wayland_server::protocol::wl_shm;
 use smithay::reexports::wayland_server::{Client, DisplayHandle};
-use smithay::utils::{Physical, Scale, Size};
+use smithay::utils::{Physical, Rectangle, Scale, Size, Transform};
 use smithay::wayland::image_capture_source::{ImageCaptureSource, ImageCaptureSourceHandler};
 use smithay::wayland::image_copy_capture::{
-    BufferConstraints, Frame, ImageCopyCaptureHandler, ImageCopyCaptureState, Session, SessionRef,
+    BufferConstraints, Frame, FrameRef, ImageCopyCaptureHandler, ImageCopyCaptureState, Session,
+    SessionRef,
 };
 use smithay::{delegate_image_capture_source, delegate_image_copy_capture};
 
@@ -17,6 +21,8 @@ use crate::niri::{LockState, State};
 use crate::protocols::toplevel_capture_source::{
     CaptureWindow, ToplevelCaptureSourceHandler, ToplevelCaptureSourceState,
 };
+use crate::render_helpers::window_capture::{render_window_to_shm, CaptureError};
+use crate::utils::get_monotonic_time;
 use crate::window::mapped::MappedId;
 
 pub struct WindowCapture {
@@ -26,9 +32,18 @@ pub struct WindowCapture {
 
 /// A session niri accepted and has not seen destroyed.
 struct CaptureSession {
-    /// Dropping it stops the session.
+    /// Dropping it stops the session and fails its frames with `stopped`.
+    ///
+    /// Declared before `pending` so that it drops first: a pending frame then ends `stopped`
+    /// rather than `unknown`.
     session: Session,
+    /// A requested frame waiting for the window to change.
+    pending: Option<Frame>,
     window: MappedId,
+    /// Whether a frame was ever served.
+    served: bool,
+    /// Whether the window committed since the last served frame.
+    dirty: bool,
 }
 
 impl WindowCapture {
@@ -73,6 +88,95 @@ impl State {
     }
 }
 
+fn constraints(size: Size<i32, Physical>) -> BufferConstraints {
+    BufferConstraints {
+        size: Size::from((size.w, size.h)),
+        shm: vec![wl_shm::Format::Argb8888],
+        dma: None,
+    }
+}
+
+impl State {
+    /// Marks the sessions on `window` dirty and serves their pending frames.
+    pub fn window_capture_committed(&mut self, window: MappedId) {
+        for index in (0..self.niri.window_capture.sessions.len()).rev() {
+            let entry = &mut self.niri.window_capture.sessions[index];
+            if entry.window != window {
+                continue;
+            }
+            entry.dirty = true;
+            if entry.pending.is_some() {
+                self.serve_window_capture(index);
+            }
+        }
+    }
+
+    /// Serves the pending frame of the session at `index`, or drops the session if its window may
+    /// no longer be captured.
+    fn serve_window_capture(&mut self, index: usize) {
+        let window = self.niri.window_capture.sessions[index].window;
+        let Some((size, scale)) = self.capturable_window(window) else {
+            // Dropping the session fails its pending frame with `stopped`.
+            self.niri.window_capture.sessions.remove(index);
+            return;
+        };
+
+        let entry = &mut self.niri.window_capture.sessions[index];
+        let Some(frame) = entry.pending.take() else {
+            return;
+        };
+
+        let current = entry.session.current_constraints().map(|c| c.size);
+        if current != Some(Size::from((size.w, size.h))) {
+            entry.session.update_constraints(constraints(size));
+            frame.fail(FailureReason::BufferConstraints);
+            return;
+        }
+
+        let Some(mapped) = self
+            .niri
+            .layout
+            .windows()
+            .map(|(_, mapped)| mapped)
+            .find(|mapped| mapped.id() == window)
+        else {
+            frame.fail(FailureReason::Unknown);
+            return;
+        };
+
+        let start = Instant::now();
+        let buffer = frame.buffer();
+        let result = self.backend.with_primary_renderer(|renderer| {
+            render_window_to_shm(renderer, mapped, size, scale, &buffer)
+        });
+
+        match result {
+            Some(Ok(())) => {
+                let damage = Rectangle::from_size(Size::from((size.w, size.h)));
+                frame.success(Transform::Normal, Some(vec![damage]), get_monotonic_time());
+
+                let entry = &mut self.niri.window_capture.sessions[index];
+                entry.served = true;
+                entry.dirty = false;
+
+                debug!(
+                    "window capture frame for window {}: {}x{} in {} us",
+                    window.get(),
+                    size.w,
+                    size.h,
+                    start.elapsed().as_micros()
+                );
+            }
+            Some(Err(CaptureError::Buffer)) => frame.fail(FailureReason::BufferConstraints),
+            Some(Err(CaptureError::Render(err))) => {
+                warn!("error rendering window capture: {err:?}");
+                frame.fail(FailureReason::Unknown);
+            }
+            None => frame.fail(FailureReason::Unknown),
+        }
+    }
+}
+
 impl ToplevelCaptureSourceHandler for State {
     fn toplevel_window(&self, handle: &ExtForeignToplevelHandleV1) -> Option<MappedId> {
         self.niri.foreign_toplevel_state.identifier_of(handle)
@@ -91,11 +195,7 @@ impl ImageCopyCaptureHandler for State {
     fn capture_constraints(&mut self, source: &ImageCaptureSource) -> Option<BufferConstraints> {
         let &CaptureWindow(window) = source.user_data().get()?;
         let (size, _) = self.capturable_window(window)?;
-        Some(BufferConstraints {
-            size: Size::from((size.w, size.h)),
-            shm: vec![wl_shm::Format::Argb8888],
-            dma: None,
-        })
+        Some(constraints(size))
     }
 
     fn new_session(&mut self, session: Session) {
@@ -104,14 +204,53 @@ impl ImageCopyCaptureHandler for State {
             return;
         };
 
-        let entry = CaptureSession { session, window };
-        debug!("window capture session for window {}", entry.window.get());
-        self.niri.window_capture.sessions.push(entry);
+        self.niri.window_capture.sessions.push(CaptureSession {
+            session,
+            pending: None,
+            window,
+            served: false,
+            dirty: false,
+        });
     }
 
-    fn frame(&mut self, _session: &SessionRef, frame: Frame) {
-        // No picture is served yet: dropping the frame fails it.
-        drop(frame);
+    fn frame(&mut self, session: &SessionRef, frame: Frame) {
+        let sessions = &self.niri.window_capture.sessions;
+        let Some(index) = sessions.iter().position(|entry| entry.session == *session) else {
+            frame.fail(FailureReason::Stopped);
+            return;
+        };
+
+        if self.capturable_window(sessions[index].window).is_none() {
+            // Drop the session while the frame is alive, so the frame ends `stopped`, not
+            // `unknown`.
+            self.niri.window_capture.sessions.remove(index);
+            frame.fail(FailureReason::Stopped);
+            return;
+        }
+
+        let entry = &mut self.niri.window_capture.sessions[index];
+        if entry.pending.is_some() {
+            frame.fail(FailureReason::Unknown);
+            return;
+        }
+
+        let wait = entry.served && !entry.dirty;
+        entry.pending = Some(frame);
+        if !wait {
+            self.serve_window_capture(index);
+        }
+    }
+
+    fn frame_aborted(&mut self, frame: FrameRef) {
+        for entry in &mut self.niri.window_capture.sessions {
+            if entry
+                .pending
+                .as_ref()
+                .is_some_and(|pending| *pending == frame)
+            {
+                entry.pending = None;
+            }
+        }
     }
 
     fn session_destroyed(&mut self, session: SessionRef) {

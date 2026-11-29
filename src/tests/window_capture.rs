@@ -1,6 +1,10 @@
-//! Window capture seen from a client: who sees the globals, which windows may be captured and what
-//! a capture session announces.
+//! Window capture seen from a client: who sees the globals, which windows may be captured, what
+//! a capture session announces and the frames it fills.
 
+use std::fs::File;
+use std::io::Write as _;
+use std::os::fd::{AsFd as _, FromRawFd as _};
+use std::os::unix::fs::FileExt as _;
 use std::sync::{Arc, Mutex};
 
 use niri_config::Config;
@@ -13,6 +17,9 @@ use smithay::reexports::wayland_protocols::ext::foreign_toplevel_list::v1::clien
 };
 use smithay::reexports::wayland_protocols::ext::image_capture_source::v1::client::ext_foreign_toplevel_image_capture_source_manager_v1::ExtForeignToplevelImageCaptureSourceManagerV1;
 use smithay::reexports::wayland_protocols::ext::image_capture_source::v1::client::ext_image_capture_source_v1::ExtImageCaptureSourceV1;
+use smithay::reexports::wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_capture_frame_v1::{
+    self, ExtImageCopyCaptureFrameV1, FailureReason,
+};
 use smithay::reexports::wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_capture_manager_v1::{
     ExtImageCopyCaptureManagerV1, Options,
 };
@@ -22,7 +29,9 @@ use smithay::reexports::wayland_protocols::ext::image_copy_capture::v1::client::
 use smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_manager_v1::ExtSessionLockManagerV1;
 use smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_v1::ExtSessionLockV1;
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
-use wayland_client::protocol::wl_shm;
+use wayland_client::protocol::wl_buffer::WlBuffer;
+use wayland_client::protocol::wl_shm::{self, WlShm};
+use wayland_client::protocol::wl_shm_pool::WlShmPool;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{delegate_noop, event_created_child, Connection, Dispatch, Proxy, QueueHandle};
 
@@ -51,6 +60,7 @@ struct Bound {
     source_manager: Option<ExtForeignToplevelImageCaptureSourceManagerV1>,
     copy_manager: Option<ExtImageCopyCaptureManagerV1>,
     lock_manager: Option<ExtSessionLockManagerV1>,
+    shm: Option<WlShm>,
     toplevels: Vec<ExtForeignToplevelHandleV1>,
 }
 
@@ -94,20 +104,57 @@ impl Capture {
 
     /// Opens a capture session on the window niri knows as `id`.
     fn session(&self, f: &mut Fixture, id: u64) -> Arc<Mutex<Probe>> {
+        self.open(f, id).1
+    }
+
+    /// Opens a capture session on the window niri knows as `id` and keeps its proxy.
+    fn open(&self, f: &mut Fixture, id: u64) -> (ExtImageCopyCaptureSessionV1, Arc<Mutex<Probe>>) {
         let handle = self.handle(id);
         let probe = Arc::new(Mutex::new(Probe::default()));
 
         let qh = f.client(self.client).qh.clone();
-        {
+        let session = {
             let bound = self.data.0.lock().unwrap();
             let sources = bound.source_manager.as_ref().expect("no source manager");
             let copies = bound.copy_manager.as_ref().expect("no copy manager");
             let source = sources.create_source(&handle, &qh, ());
-            copies.create_session(&source, Options::empty(), &qh, probe.clone());
-        }
+            copies.create_session(&source, Options::empty(), &qh, probe.clone())
+        };
         f.double_roundtrip(self.client);
 
-        probe
+        (session, probe)
+    }
+
+    /// A `wl_shm` buffer of this client, in a pool with 32 spare bytes after it.
+    fn shm_buffer(
+        &self,
+        f: &mut Fixture,
+        width: i32,
+        height: i32,
+        stride: i32,
+        offset: i32,
+        format: wl_shm::Format,
+    ) -> ShmBuffer {
+        let qh = f.client(self.client).qh.clone();
+        let bound = self.data.0.lock().unwrap();
+        let shm = bound.shm.as_ref().expect("no wl_shm");
+        ShmBuffer::new(shm, &qh, width, height, stride, offset, format)
+    }
+
+    /// Asks for a frame into `buffer` and lets niri answer.
+    fn frame(
+        &self,
+        f: &mut Fixture,
+        session: &ExtImageCopyCaptureSessionV1,
+        buffer: &ShmBuffer,
+    ) -> (ExtImageCopyCaptureFrameV1, Arc<Mutex<FrameProbe>>) {
+        let qh = f.client(self.client).qh.clone();
+        let probe = Arc::new(Mutex::new(FrameProbe::default()));
+        let frame = session.create_frame(&qh, probe.clone());
+        frame.attach_buffer(&buffer.buffer);
+        frame.capture();
+        f.double_roundtrip(self.client);
+        (frame, probe)
     }
 
     fn lock_session(&self, f: &mut Fixture) {
@@ -119,6 +166,121 @@ impl Capture {
         }
         f.double_roundtrip(self.client);
     }
+}
+
+/// What a capture frame has told its client so far.
+#[derive(Debug, Default)]
+struct FrameProbe {
+    ready: bool,
+    failed: Option<FailureReason>,
+    damage: Vec<(i32, i32, i32, i32)>,
+}
+
+const SPARE: usize = 32;
+const FILL: u8 = 0xAA;
+
+/// A `wl_shm` buffer over a memfd whose bytes start as `FILL`.
+struct ShmBuffer {
+    file: File,
+    len: usize,
+    buffer: WlBuffer,
+    _pool: WlShmPool,
+}
+
+impl ShmBuffer {
+    fn new(
+        shm: &WlShm,
+        qh: &QueueHandle<State>,
+        width: i32,
+        height: i32,
+        stride: i32,
+        offset: i32,
+        format: wl_shm::Format,
+    ) -> Self {
+        let len = usize::try_from(offset + stride * height).unwrap() + SPARE;
+
+        // SAFETY: memfd_create returns a new fd or -1, checked below.
+        let fd = unsafe { libc::memfd_create(c"window-capture-test".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(fd >= 0, "memfd_create failed");
+        // SAFETY: the fd is new and owned by nothing else.
+        let mut file = unsafe { File::from_raw_fd(fd) };
+        file.write_all(&vec![FILL; len]).unwrap();
+
+        let pool = shm.create_pool(file.as_fd(), i32::try_from(len).unwrap(), qh, ());
+        let buffer = pool.create_buffer(offset, width, height, stride, format, qh, ());
+        Self {
+            file,
+            len,
+            buffer,
+            _pool: pool,
+        }
+    }
+
+    /// The whole pool.
+    fn bytes(&self) -> Vec<u8> {
+        let mut bytes = vec![0; self.len];
+        self.file.read_exact_at(&mut bytes, 0).unwrap();
+        bytes
+    }
+}
+
+const RED: [u32; 4] = [u32::MAX, 0, 0, u32::MAX];
+const GREEN: [u32; 4] = [0, u32::MAX, 0, u32::MAX];
+/// Opaque red and green as `Argb8888` lays them out in memory.
+const RED_BYTES: [u8; 4] = [0, 0, 255, 255];
+const GREEN_BYTES: [u8; 4] = [0, 255, 0, 255];
+
+fn attach_colour(f: &mut Fixture, client: ClientId, surface: &WlSurface, [r, g, b, a]: [u32; 4]) {
+    let window = f.client(client).window(surface);
+    let buffer = window
+        .spbm
+        .create_u32_rgba_buffer(r, g, b, a, &window.qh, ());
+    window.surface.attach(Some(&buffer), 0, 0);
+}
+
+/// Maps a 100×100 window of one colour and returns its surface and the id niri gave it.
+fn map_coloured_window(f: &mut Fixture, client: ClientId, colour: [u32; 4]) -> (WlSurface, u64) {
+    let (surface, id) = map_window(f, client, None);
+    attach_colour(f, client, &surface, colour);
+    f.client(client).window(&surface).commit();
+    f.double_roundtrip(client);
+    (surface, id)
+}
+
+/// A rendering fixture with a red window and a capture session on it.
+fn set_up_red() -> (
+    Fixture,
+    ClientId,
+    WlSurface,
+    u64,
+    Capture,
+    ExtImageCopyCaptureSessionV1,
+) {
+    let mut f = Fixture::new();
+    f.niri_state().backend.headless().add_renderer().unwrap();
+    f.add_output(1, (1920, 1080));
+    let client = f.add_client();
+    let (surface, id) = map_coloured_window(&mut f, client, RED);
+    let capture = Capture::new(&mut f, client);
+    let (session, probe) = capture.open(&mut f, id);
+    assert_accepted(&probe);
+    (f, client, surface, id, capture, session)
+}
+
+fn assert_ready(probe: &Mutex<FrameProbe>) {
+    let probe = probe.lock().unwrap();
+    assert!(probe.ready, "the frame is not ready: {probe:?}");
+    assert_eq!(probe.failed, None);
+}
+
+fn assert_waiting(probe: &Mutex<FrameProbe>) {
+    let probe = probe.lock().unwrap();
+    assert!(!probe.ready, "the frame is ready: {probe:?}");
+    assert_eq!(probe.failed, None);
+}
+
+fn first_pixel(buffer: &ShmBuffer) -> [u8; 4] {
+    buffer.bytes()[..4].try_into().unwrap()
 }
 
 fn toplevel<T>(handle: &ExtForeignToplevelHandleV1, read: impl FnOnce(&Toplevel) -> T) -> T {
@@ -325,6 +487,186 @@ fn a_closed_window_s_handle_gets_a_stopped_session() {
     assert_refused(&capture.session(&mut f, id));
 }
 
+#[test]
+fn a_frame_holds_the_window_s_pixels() {
+    let (mut f, _, _, _, capture, session) = set_up_red();
+    let buffer = capture.shm_buffer(&mut f, 100, 100, 400, 0, wl_shm::Format::Argb8888);
+
+    let (_frame, probe) = capture.frame(&mut f, &session, &buffer);
+
+    assert_ready(&probe);
+    assert_eq!(probe.lock().unwrap().damage, [(0, 0, 100, 100)]);
+    let bytes = buffer.bytes();
+    assert_eq!(bytes[..4], RED_BYTES);
+    let last = 400 * 100 - 4;
+    assert_eq!(bytes[last..last + 4], RED_BYTES);
+}
+
+#[test]
+fn a_wider_stride_and_an_offset_are_filled_row_by_row() {
+    let (mut f, _, _, _, capture, session) = set_up_red();
+    let (offset, stride) = (64, 416);
+    let buffer = capture.shm_buffer(&mut f, 100, 100, stride, offset, wl_shm::Format::Argb8888);
+
+    let (_frame, probe) = capture.frame(&mut f, &session, &buffer);
+
+    assert_ready(&probe);
+    let bytes = buffer.bytes();
+    let (offset, stride) = (offset as usize, stride as usize);
+    assert_eq!(bytes.len(), offset + stride * 100 + SPARE);
+    assert!(
+        bytes[..offset].iter().all(|&b| b == FILL),
+        "the leading bytes"
+    );
+    for y in 0..100 {
+        let row = &bytes[offset + y * stride..offset + (y + 1) * stride];
+        assert!(
+            row[..400].chunks(4).all(|pixel| pixel == RED_BYTES),
+            "row {y}"
+        );
+        assert!(row[400..].iter().all(|&b| b == FILL), "row {y}'s padding");
+    }
+    assert!(
+        bytes[offset + stride * 100..].iter().all(|&b| b == FILL),
+        "the trailing bytes"
+    );
+}
+
+#[test]
+fn a_wrong_buffer_fails_with_buffer_constraints() {
+    let (mut f, _, _, _, capture, session) = set_up_red();
+
+    for (width, stride, format) in [
+        (101, 404, wl_shm::Format::Argb8888),
+        (99, 396, wl_shm::Format::Argb8888),
+        (100, 400, wl_shm::Format::Xrgb8888),
+    ] {
+        let buffer = capture.shm_buffer(&mut f, width, 100, stride, 0, format);
+
+        let (_frame, probe) = capture.frame(&mut f, &session, &buffer);
+
+        let failed = probe.lock().unwrap().failed;
+        assert_eq!(
+            failed,
+            Some(FailureReason::BufferConstraints),
+            "{width} {format:?}"
+        );
+        assert!(
+            buffer.bytes().iter().all(|&b| b == FILL),
+            "{width} {format:?}"
+        );
+    }
+}
+
+#[test]
+fn a_resized_window_sends_new_constraints() {
+    let (mut f, client, surface, id, capture, _) = set_up_red();
+    let (session, probe) = capture.open(&mut f, id);
+
+    let window = f.client(client).window(&surface);
+    window.set_size(150, 100);
+    window.commit();
+    f.double_roundtrip(client);
+
+    let buffer = capture.shm_buffer(&mut f, 100, 100, 400, 0, wl_shm::Format::Argb8888);
+    let (_frame, frame_probe) = capture.frame(&mut f, &session, &buffer);
+
+    let failed = frame_probe.lock().unwrap().failed;
+    assert_eq!(failed, Some(FailureReason::BufferConstraints));
+    let probe = probe.lock().unwrap();
+    assert_eq!(probe.size, Some((150, 100)));
+    assert_eq!(probe.done, 2);
+    assert!(!probe.stopped);
+}
+
+#[test]
+fn a_second_frame_waits_for_a_commit() {
+    let (mut f, client, surface, _, capture, session) = set_up_red();
+    let buffer = capture.shm_buffer(&mut f, 100, 100, 400, 0, wl_shm::Format::Argb8888);
+    let (_first, probe) = capture.frame(&mut f, &session, &buffer);
+    assert_ready(&probe);
+
+    let (_second, probe) = capture.frame(&mut f, &session, &buffer);
+    f.double_roundtrip(client);
+    assert_waiting(&probe);
+
+    attach_colour(&mut f, client, &surface, GREEN);
+    f.client(client).window(&surface).commit();
+    f.double_roundtrip(client);
+
+    assert_ready(&probe);
+    assert_eq!(first_pixel(&buffer), GREEN_BYTES);
+}
+
+#[test]
+fn a_commit_before_the_request_serves_at_once() {
+    let (mut f, client, surface, _, capture, session) = set_up_red();
+    let buffer = capture.shm_buffer(&mut f, 100, 100, 400, 0, wl_shm::Format::Argb8888);
+    let (_first, probe) = capture.frame(&mut f, &session, &buffer);
+    assert_ready(&probe);
+
+    attach_colour(&mut f, client, &surface, GREEN);
+    f.client(client).window(&surface).commit();
+    f.double_roundtrip(client);
+    let (_second, probe) = capture.frame(&mut f, &session, &buffer);
+
+    assert_ready(&probe);
+    assert_eq!(first_pixel(&buffer), GREEN_BYTES);
+}
+
+#[test]
+fn a_second_pending_frame_fails() {
+    let (mut f, _, _, _, capture, session) = set_up_red();
+    let buffer = capture.shm_buffer(&mut f, 100, 100, 400, 0, wl_shm::Format::Argb8888);
+    let (_first, probe) = capture.frame(&mut f, &session, &buffer);
+    assert_ready(&probe);
+
+    let (_a, a) = capture.frame(&mut f, &session, &buffer);
+    let (_b, b) = capture.frame(&mut f, &session, &buffer);
+
+    assert_eq!(b.lock().unwrap().failed, Some(FailureReason::Unknown));
+    assert_waiting(&a);
+}
+
+#[test]
+fn a_destroyed_pending_frame_makes_room_for_another() {
+    let (mut f, client, surface, _, capture, session) = set_up_red();
+    let buffer = capture.shm_buffer(&mut f, 100, 100, 400, 0, wl_shm::Format::Argb8888);
+    let (_first, probe) = capture.frame(&mut f, &session, &buffer);
+    assert_ready(&probe);
+
+    let (a, a_probe) = capture.frame(&mut f, &session, &buffer);
+    assert_waiting(&a_probe);
+    a.destroy();
+    f.double_roundtrip(client);
+
+    let (_b, b) = capture.frame(&mut f, &session, &buffer);
+    assert_waiting(&b);
+
+    f.client(client).window(&surface).commit();
+    f.double_roundtrip(client);
+    assert_ready(&b);
+}
+
+#[test]
+fn a_suspended_window_gives_its_last_frame() {
+    let (mut f, client, _, id, capture, session) = set_up_red();
+
+    f.niri_state()
+        .run_ipc_action(Action::SetWindowSuspended {
+            id,
+            suspended: true,
+        })
+        .unwrap();
+    f.double_roundtrip(client);
+
+    let buffer = capture.shm_buffer(&mut f, 100, 100, 400, 0, wl_shm::Format::Argb8888);
+    let (_frame, probe) = capture.frame(&mut f, &session, &buffer);
+
+    assert_ready(&probe);
+    assert_eq!(first_pixel(&buffer), RED_BYTES);
+}
+
 impl Dispatch<WlRegistry, Arc<CaptureData>> for State {
     fn event(
         _state: &mut Self,
@@ -350,6 +692,8 @@ impl Dispatch<WlRegistry, Arc<CaptureData>> for State {
             bound.copy_manager = Some(registry.bind(name, 1, qh, ()));
         } else if interface == ExtSessionLockManagerV1::interface().name {
             bound.lock_manager = Some(registry.bind(name, 1, qh, ()));
+        } else if interface == WlShm::interface().name {
+            bound.shm = Some(registry.bind(name, 1, qh, ()));
         }
     }
 }
@@ -415,8 +759,37 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, Arc<Mutex<Probe>>> for State {
     }
 }
 
+impl Dispatch<ExtImageCopyCaptureFrameV1, Arc<Mutex<FrameProbe>>> for State {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ExtImageCopyCaptureFrameV1,
+        event: ext_image_copy_capture_frame_v1::Event,
+        data: &Arc<Mutex<FrameProbe>>,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        use ext_image_copy_capture_frame_v1::Event;
+
+        let mut probe = data.lock().unwrap();
+        match event {
+            Event::Damage {
+                x,
+                y,
+                width,
+                height,
+            } => probe.damage.push((x, y, width, height)),
+            Event::Ready => probe.ready = true,
+            Event::Failed { reason } => probe.failed = Some(reason.into_result().unwrap()),
+            Event::Transform { .. } | Event::PresentationTime { .. } => (),
+            _ => panic!("unexpected frame event: {event:?}"),
+        }
+    }
+}
+
 delegate_noop!(State: ExtForeignToplevelImageCaptureSourceManagerV1);
 delegate_noop!(State: ExtImageCaptureSourceV1);
 delegate_noop!(State: ExtImageCopyCaptureManagerV1);
 delegate_noop!(State: ExtSessionLockManagerV1);
 delegate_noop!(State: ignore ExtSessionLockV1);
+delegate_noop!(State: ignore WlShm);
+delegate_noop!(State: WlShmPool);
