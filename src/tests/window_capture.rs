@@ -440,10 +440,24 @@ fn set_up() -> (Fixture, ClientId) {
 
 /// Maps a 100×100 window and returns its surface and the id niri gave it.
 fn map_window(f: &mut Fixture, client: ClientId, title: Option<&str>) -> (WlSurface, u64) {
+    map_window_with_parent(f, client, title, None)
+}
+
+/// `map_window` for a window that may be the child of `parent`.
+fn map_window_with_parent(
+    f: &mut Fixture,
+    client: ClientId,
+    title: Option<&str>,
+    parent: Option<&WlSurface>,
+) -> (WlSurface, u64) {
+    let parent = parent.map(|parent| f.client(client).window(parent).xdg_toplevel.clone());
     let window = f.client(client).create_window();
     let surface = window.surface.clone();
     if let Some(title) = title {
         window.set_title(title);
+    }
+    if let Some(parent) = &parent {
+        window.xdg_toplevel.set_parent(Some(parent));
     }
     window.commit();
     f.roundtrip(client);
@@ -954,6 +968,163 @@ fn destroying_the_session_or_the_client_with_a_pending_frame_cleans_up() {
     // The window's next commit finds nothing left to serve.
     p.f.client(p.client).window(&p.surface).commit();
     p.f.double_roundtrip(p.client);
+}
+
+/// A rendering fixture without a rule, a client and its capture registry.
+fn set_up_rendering() -> (Fixture, ClientId) {
+    let mut f = Fixture::with_config(Config::default());
+    f.niri_state().backend.headless().add_renderer().unwrap();
+    f.add_output(1, (1920, 1080));
+    let client = f.add_client();
+    (f, client)
+}
+
+fn map_red_window(f: &mut Fixture, client: ClientId, title: &str) -> (WlSurface, u64) {
+    let (surface, id) = map_window(f, client, Some(title));
+    attach_colour(f, client, &surface, RED);
+    f.client(client).window(&surface).commit();
+    f.double_roundtrip(client);
+    (surface, id)
+}
+
+fn act(f: &mut Fixture, client: ClientId, action: Action) {
+    f.niri_state().run_ipc_action(action);
+    f.double_roundtrip(client);
+}
+
+fn minimize(f: &mut Fixture, client: ClientId, id: u64) {
+    let action = Action::MinimizeWindow {
+        id: Some(id),
+        transition: None,
+    };
+    act(f, client, action);
+}
+
+/// Restores `id` and, before niri refreshes, opens a session on it and asks for a frame; then
+/// checks that no pixel came out.
+fn assert_restored_and_refused(f: &mut Fixture, client: ClientId, capture: &Capture, id: u64) {
+    f.niri_state()
+        .run_ipc_action(Action::RestoreWindow {
+            id,
+            transition: None,
+        })
+        .unwrap();
+    let buffer = capture.shm_buffer(f, 100, 100, 400, 0, wl_shm::Format::Argb8888);
+    let (session, session_probe) = capture.create_session(f, id);
+    let (_frame, frame_probe) = capture.request_frame(f, &session, &buffer);
+    f.double_roundtrip(client);
+
+    assert_refused(&session_probe);
+    assert!(!frame_probe.lock().unwrap().ready);
+    assert_untouched(&buffer);
+}
+
+/// Two windows in one column, the second active; returns the first, non-active one.
+fn map_two_in_a_column(f: &mut Fixture, client: ClientId) -> u64 {
+    let (_, first) = map_red_window(f, client, "secret");
+    map_red_window(f, client, "plain");
+    act(f, client, Action::ConsumeOrExpelWindowLeft { id: None });
+    first
+}
+
+#[test]
+fn a_title_changed_while_minimized_is_judged_by_the_reloaded_rules() {
+    let (mut f, client) = set_up_rendering();
+    let (surface, id) = map_red_window(&mut f, client, "plain");
+    let capture = Capture::new(&mut f, client);
+    minimize(&mut f, client, id);
+
+    let window = f.client(client).window(&surface);
+    window.set_title("secret");
+    window.commit();
+    f.double_roundtrip(client);
+    f.niri_state().reload_config(Ok(secret_rule()));
+    f.double_roundtrip(client);
+
+    assert_restored_and_refused(&mut f, client, &capture, id);
+}
+
+#[test]
+fn a_minimized_inactive_tile_is_judged_by_the_reloaded_rules() {
+    let (mut f, client) = set_up_rendering();
+    let id = map_two_in_a_column(&mut f, client);
+    let capture = Capture::new(&mut f, client);
+    minimize(&mut f, client, id);
+
+    f.niri_state().reload_config(Ok(secret_rule()));
+    f.double_roundtrip(client);
+
+    assert_restored_and_refused(&mut f, client, &capture, id);
+}
+
+#[test]
+fn a_minimized_inactive_tile_is_judged_by_the_rules_after_startup() {
+    let config = Config::parse_mem(
+        r#"
+        window-rule {
+            match at-startup=false
+            block-out-from "screencast"
+        }
+        "#,
+    )
+    .unwrap();
+    let mut f = Fixture::with_config(config);
+    f.niri_state().backend.headless().add_renderer().unwrap();
+    f.add_output(1, (1920, 1080));
+    let client = f.add_client();
+    f.niri().is_at_startup = true;
+    let id = map_two_in_a_column(&mut f, client);
+    let capture = Capture::new(&mut f, client);
+    assert_accepted(&capture.session(&mut f, id));
+    minimize(&mut f, client, id);
+
+    // What the startup timeout does.
+    f.niri().is_at_startup = false;
+    f.niri().recompute_window_rules();
+    f.double_roundtrip(client);
+
+    assert_restored_and_refused(&mut f, client, &capture, id);
+}
+
+#[test]
+fn a_restored_parent_is_judged_by_the_reloaded_rules() {
+    let (mut f, client) = set_up_rendering();
+    let (parent_surface, parent) = map_red_window(&mut f, client, "secret");
+    let (_, child) = map_window_with_parent(&mut f, client, None, Some(&parent_surface));
+    act(
+        &mut f,
+        client,
+        Action::MoveWindowToTiling { id: Some(child) },
+    );
+    act(&mut f, client, Action::FocusWindow { id: child });
+    act(
+        &mut f,
+        client,
+        Action::ConsumeOrExpelWindowLeft { id: Some(child) },
+    );
+    let capture = Capture::new(&mut f, client);
+
+    // Minimizes the parent and its child.
+    minimize(&mut f, client, parent);
+    f.niri_state().reload_config(Ok(secret_rule()));
+    f.double_roundtrip(client);
+    act(
+        &mut f,
+        client,
+        Action::RestoreWindow {
+            id: parent,
+            transition: None,
+        },
+    );
+    f.double_roundtrip(client);
+
+    let buffer = capture.shm_buffer(&mut f, 100, 100, 400, 0, wl_shm::Format::Argb8888);
+    let (session, session_probe) = capture.open(&mut f, parent);
+    let (_frame, frame_probe) = capture.frame(&mut f, &session, &buffer);
+
+    assert_refused(&session_probe);
+    assert!(!frame_probe.lock().unwrap().ready);
+    assert_untouched(&buffer);
 }
 
 impl Dispatch<WlRegistry, Arc<CaptureData>> for State {

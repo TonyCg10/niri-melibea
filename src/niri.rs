@@ -4113,6 +4113,13 @@ impl Niri {
                 mapped.update_tiled_state(config.prefer_no_csd);
             }
         });
+        // Minimized windows too, or a restored window would come back with stale rules.
+        for mapped in self.layout.minimized_windows_mut() {
+            if mapped.recompute_window_rules_if_needed(window_rules, self.is_at_startup) {
+                windows.push(mapped.window.clone());
+                mapped.update_tiled_state(config.prefer_no_csd);
+            }
+        }
         drop(config);
 
         for win in windows {
@@ -6587,6 +6594,13 @@ impl Niri {
                     windows.push(mapped.window.clone());
                 }
             });
+            // Minimized windows too, or a restored window would come back with stale rules. They
+            // are outside any workspace, so they are not relayered.
+            for mapped in self.layout.minimized_windows_mut() {
+                if mapped.recompute_window_rules(window_rules, self.is_at_startup) {
+                    windows.push(mapped.window.clone());
+                }
+            }
             let changed = !windows.is_empty();
             for (win, floating, width, height) in relayer {
                 self.layout
