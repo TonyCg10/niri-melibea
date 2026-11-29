@@ -96,10 +96,19 @@ impl Fixture {
     }
 
     pub fn add_client(&mut self) -> ClientId {
+        self.add_client_with(false)
+    }
+
+    /// Adds a client niri treats as restricted, as it does a sandboxed one.
+    pub fn add_restricted_client(&mut self) -> ClientId {
+        self.add_client_with(true)
+    }
+
+    fn add_client_with(&mut self, restricted: bool) -> ClientId {
         let (sock1, sock2) = UnixStream::pair().unwrap();
         self.niri().insert_client(NewClient {
             client: sock1,
-            restricted: false,
+            restricted,
             credentials_unknown: false,
         });
 

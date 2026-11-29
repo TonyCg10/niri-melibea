@@ -13,4 +13,5 @@ mod remove_output;
 mod secondary;
 mod suspend;
 mod transactions;
+mod window_capture;
 mod window_opening;

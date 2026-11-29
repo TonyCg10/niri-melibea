@@ -1,6 +1,7 @@
 pub mod background_effect;
 mod compositor;
 mod layer_shell;
+pub mod window_capture;
 mod xdg_shell;
 
 use std::fs::File;
