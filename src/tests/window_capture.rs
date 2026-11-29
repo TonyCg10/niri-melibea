@@ -1136,6 +1136,20 @@ fn scale_2() -> Config {
     Config::parse_mem(r#"output "headless-1" { scale 2.0; }"#).unwrap()
 }
 
+/// A buffer of the new size, asked for right after the constraints changed, is served without a
+/// commit: the client has no picture of that size yet.
+fn assert_served_at_scale_2(
+    f: &mut Fixture,
+    capture: &Capture,
+    session: &ExtImageCopyCaptureSessionV1,
+) {
+    let buffer = capture.shm_buffer(f, 200, 200, 800, 0, wl_shm::Format::Argb8888);
+    let (_frame, probe) = capture.frame(f, session, &buffer);
+
+    assert_ready(&probe);
+    assert_eq!(first_pixel(&buffer), RED_BYTES);
+}
+
 #[test]
 fn a_frame_after_a_scale_change_gets_new_constraints() {
     let (mut f, client, _, _, capture, session, session_probe) = set_up_red_with(Config::default());
@@ -1150,10 +1164,13 @@ fn a_frame_after_a_scale_change_gets_new_constraints() {
 
     assert_failed(&second, FailureReason::BufferConstraints);
     assert_untouched(&second_buffer);
-    let probe = session_probe.lock().unwrap();
-    assert_eq!(probe.size, Some((200, 200)));
-    assert_eq!(probe.done, 2);
-    assert!(!probe.stopped);
+    {
+        let probe = session_probe.lock().unwrap();
+        assert_eq!(probe.size, Some((200, 200)));
+        assert_eq!(probe.done, 2);
+        assert!(!probe.stopped);
+    }
+    assert_served_at_scale_2(&mut f, &capture, &session);
 }
 
 #[test]
@@ -1165,22 +1182,26 @@ fn a_pending_frame_fails_when_the_scale_changes() {
 
     assert_failed(&p.frame_probe, FailureReason::BufferConstraints);
     assert_untouched(&p.buffer);
-    let probe = p.session_probe.lock().unwrap();
-    assert_eq!(probe.size, Some((200, 200)));
-    assert_eq!(probe.done, 2);
-    assert!(!probe.stopped);
+    {
+        let probe = p.session_probe.lock().unwrap();
+        assert_eq!(probe.size, Some((200, 200)));
+        assert_eq!(probe.done, 2);
+        assert!(!probe.stopped);
+    }
+    assert_served_at_scale_2(&mut p.f, &p.capture, &p.session);
 }
 
 #[test]
 fn a_frame_keeps_the_window_s_orientation() {
     let (mut f, client, surface, _, capture, session) = set_up_red();
 
-    // Green in the top-left quarter, red elsewhere.
+    // A green rectangle in the top-left corner, wider than tall, so that flipping, mirroring and
+    // transposing all show.
     let picture = capture.shm_buffer(&mut f, 100, 100, 400, 0, wl_shm::Format::Argb8888);
     let mut pattern = Vec::with_capacity(400 * 100);
     for y in 0..100 {
         for x in 0..100 {
-            let pixel = if x < 50 && y < 50 {
+            let pixel = if x < 60 && y < 30 {
                 GREEN_BYTES
             } else {
                 RED_BYTES
@@ -1204,8 +1225,9 @@ fn a_frame_keeps_the_window_s_orientation() {
         |x: usize, y: usize| -> [u8; 4] { bytes[y * 400 + x * 4..][..4].try_into().unwrap() };
     for (x, y, expected) in [
         (0, 0, GREEN_BYTES),
-        (49, 49, GREEN_BYTES),
-        (50, 50, RED_BYTES),
+        (59, 29, GREEN_BYTES),
+        (29, 59, RED_BYTES),
+        (60, 30, RED_BYTES),
         (99, 0, RED_BYTES),
         (0, 99, RED_BYTES),
         (99, 99, RED_BYTES),

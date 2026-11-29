@@ -183,6 +183,8 @@ impl State {
 
         if entry.is_stale(size) {
             entry.session.update_constraints(constraints(size));
+            // The client has no picture of this size yet: its retry must not wait for a commit.
+            entry.dirty = true;
             frame.fail(FailureReason::BufferConstraints);
             return;
         }
