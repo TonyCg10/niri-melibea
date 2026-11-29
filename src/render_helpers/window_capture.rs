@@ -138,3 +138,123 @@ pub fn render_window_to_shm(
     })
     .map_err(|_| CaptureError::Buffer)?
 }
+
+#[cfg(test)]
+mod tests {
+    //! smithay refuses most bad buffers before they reach the compositor, so the headless capture
+    //! tests cannot drive these checks.
+
+    use super::*;
+
+    const WIDTH: i32 = 100;
+    const HEIGHT: i32 = 50;
+    /// The pool length that exactly holds `fitting()`.
+    const LEN: usize = 64 + 416 * 50;
+
+    fn fitting() -> BufferData {
+        BufferData {
+            offset: 64,
+            width: WIDTH,
+            height: HEIGHT,
+            stride: 416,
+            format: wl_shm::Format::Argb8888,
+        }
+    }
+
+    fn check(data: BufferData, pool_len: usize) -> Option<Layout> {
+        layout(&data, pool_len, Size::from((WIDTH, HEIGHT)))
+    }
+
+    #[test]
+    fn an_exact_fit_is_accepted() {
+        let layout = check(fitting(), LEN).expect("the buffer fits");
+
+        assert_eq!(layout.offset, 64);
+        assert_eq!(layout.stride, 416);
+        assert_eq!(layout.row, 400);
+        assert_eq!(layout.height, 50);
+    }
+
+    #[test]
+    fn a_narrow_or_negative_stride_is_rejected() {
+        for stride in [399, 0, -416, i32::MIN] {
+            let data = BufferData {
+                stride,
+                ..fitting()
+            };
+            assert!(check(data, LEN).is_none(), "stride {stride}");
+        }
+    }
+
+    #[test]
+    fn a_negative_offset_is_rejected() {
+        for offset in [-1, i32::MIN] {
+            let data = BufferData {
+                offset,
+                ..fitting()
+            };
+            assert!(check(data, LEN).is_none(), "offset {offset}");
+        }
+    }
+
+    #[test]
+    fn a_pool_one_byte_short_is_rejected() {
+        assert!(check(fitting(), LEN - 1).is_none());
+    }
+
+    #[test]
+    fn a_wrong_format_or_size_is_rejected() {
+        for data in [
+            BufferData {
+                format: wl_shm::Format::Xrgb8888,
+                ..fitting()
+            },
+            BufferData {
+                width: WIDTH - 1,
+                ..fitting()
+            },
+            BufferData {
+                width: WIDTH + 1,
+                ..fitting()
+            },
+            BufferData {
+                height: HEIGHT - 1,
+                ..fitting()
+            },
+            BufferData {
+                height: HEIGHT + 1,
+                ..fitting()
+            },
+        ] {
+            assert!(check(data, LEN).is_none(), "{data:?}");
+        }
+    }
+
+    #[test]
+    fn values_that_overflow_the_client_s_integers_are_rejected() {
+        // The end of the buffer does not fit in 32 bits.
+        for data in [
+            BufferData {
+                offset: i32::MAX,
+                ..fitting()
+            },
+            BufferData {
+                stride: i32::MAX,
+                ..fitting()
+            },
+        ] {
+            assert!(check(data, LEN).is_none(), "{data:?}");
+        }
+
+        // The largest values of all: no wrap-around may bring the end back inside the pool.
+        let data = BufferData {
+            offset: i32::MAX,
+            width: i32::MAX,
+            height: i32::MAX,
+            stride: i32::MAX,
+            format: wl_shm::Format::Argb8888,
+        };
+        let size = Size::from((i32::MAX, i32::MAX));
+        assert!(layout(&data, LEN, size).is_none());
+    }
+}

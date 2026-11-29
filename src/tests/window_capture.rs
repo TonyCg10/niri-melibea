@@ -256,7 +256,23 @@ fn set_up_red() -> (
     Capture,
     ExtImageCopyCaptureSessionV1,
 ) {
-    let mut f = Fixture::new();
+    let (f, client, surface, id, capture, session, _) = set_up_red_with(Config::default());
+    (f, client, surface, id, capture, session)
+}
+
+/// `set_up_red` with a config, also returning what the session was told.
+fn set_up_red_with(
+    config: Config,
+) -> (
+    Fixture,
+    ClientId,
+    WlSurface,
+    u64,
+    Capture,
+    ExtImageCopyCaptureSessionV1,
+    Arc<Mutex<Probe>>,
+) {
+    let mut f = Fixture::with_config(config);
     f.niri_state().backend.headless().add_renderer().unwrap();
     f.add_output(1, (1920, 1080));
     let client = f.add_client();
@@ -264,7 +280,96 @@ fn set_up_red() -> (
     let capture = Capture::new(&mut f, client);
     let (session, probe) = capture.open(&mut f, id);
     assert_accepted(&probe);
-    (f, client, surface, id, capture, session)
+    (f, client, surface, id, capture, session, probe)
+}
+
+/// A session that has served one frame and holds a second one, waiting for a commit.
+struct Pending {
+    f: Fixture,
+    client: ClientId,
+    surface: WlSurface,
+    id: u64,
+    capture: Capture,
+    session: ExtImageCopyCaptureSessionV1,
+    session_probe: Arc<Mutex<Probe>>,
+    /// The waiting frame's buffer, never written so far.
+    buffer: ShmBuffer,
+    frame_probe: Arc<Mutex<FrameProbe>>,
+}
+
+fn set_up_pending(config: Config) -> Pending {
+    let (mut f, client, surface, id, capture, session, session_probe) = set_up_red_with(config);
+    let first = capture.shm_buffer(&mut f, 100, 100, 400, 0, wl_shm::Format::Argb8888);
+    let (_, probe) = capture.frame(&mut f, &session, &first);
+    assert_ready(&probe);
+
+    let buffer = capture.shm_buffer(&mut f, 100, 100, 400, 0, wl_shm::Format::Argb8888);
+    let (_, frame_probe) = capture.frame(&mut f, &session, &buffer);
+    assert_waiting(&frame_probe);
+
+    Pending {
+        f,
+        client,
+        surface,
+        id,
+        capture,
+        session,
+        session_probe,
+        buffer,
+        frame_probe,
+    }
+}
+
+fn assert_untouched(buffer: &ShmBuffer) {
+    assert!(
+        buffer.bytes().iter().all(|&b| b == FILL),
+        "the pool was written"
+    );
+}
+
+fn assert_failed(probe: &Mutex<FrameProbe>, reason: FailureReason) {
+    let probe = probe.lock().unwrap();
+    assert!(!probe.ready, "the frame is ready: {probe:?}");
+    assert_eq!(probe.failed, Some(reason));
+}
+
+/// The session and its pending frame were stopped, no pixel was handed out and niri holds nothing.
+fn assert_stopped(pending: &mut Pending) {
+    {
+        let probe = pending.session_probe.lock().unwrap();
+        assert!(probe.stopped, "the session is not stopped: {probe:?}");
+    }
+    assert_failed(&pending.frame_probe, FailureReason::Stopped);
+    assert_untouched(&pending.buffer);
+    assert_eq!(pending.f.niri().window_capture.session_count(), 0);
+}
+
+/// Blocks windows that are the target of a window cast: a rule niri only flags for its next
+/// refresh.
+fn flagged_rule() -> Config {
+    Config::parse_mem(
+        r#"
+        window-rule {
+            match is-window-cast-target=true
+            block-out-from "screencast"
+        }
+        "#,
+    )
+    .unwrap()
+}
+
+/// Makes the flagged rule match without letting niri refresh before it reads the next request.
+fn flag_the_window(f: &mut Fixture) {
+    f.niri()
+        .layout
+        .with_windows_mut(|mapped, _| mapped.set_is_window_cast_target(true));
+}
+
+fn disconnect(f: &mut Fixture, client: ClientId) {
+    f.state.clients.retain(|c| c.id != client);
+    for _ in 0..10 {
+        f.dispatch();
+    }
 }
 
 fn assert_ready(probe: &Mutex<FrameProbe>) {
@@ -665,6 +770,186 @@ fn a_suspended_window_gives_its_last_frame() {
 
     assert_ready(&probe);
     assert_eq!(first_pixel(&buffer), RED_BYTES);
+}
+
+#[test]
+fn minimizing_stops_the_session() {
+    let mut p = set_up_pending(Config::default());
+
+    p.f.niri_state()
+        .run_ipc_action(Action::MinimizeWindow {
+            id: Some(p.id),
+            transition: None,
+        })
+        .unwrap();
+    p.f.double_roundtrip(p.client);
+
+    assert_stopped(&mut p);
+}
+
+#[test]
+fn a_rule_that_starts_to_match_stops_the_session() {
+    let config = Config::parse_mem(
+        r#"
+        window-rule {
+            match title="secret"
+            block-out-from "screencast"
+        }
+        "#,
+    )
+    .unwrap();
+    let mut p = set_up_pending(config);
+
+    let window = p.f.client(p.client).window(&p.surface);
+    window.set_title("secret");
+    window.commit();
+    p.f.double_roundtrip(p.client);
+
+    assert_stopped(&mut p);
+}
+
+#[test]
+fn locking_stops_the_session() {
+    let mut p = set_up_pending(Config::default());
+
+    p.capture.lock_session(&mut p.f);
+
+    assert_stopped(&mut p);
+}
+
+#[test]
+fn unmapping_stops_the_session() {
+    let mut p = set_up_pending(Config::default());
+
+    let window = p.f.client(p.client).window(&p.surface);
+    window.attach_null();
+    window.commit();
+    p.f.double_roundtrip(p.client);
+
+    assert_stopped(&mut p);
+}
+
+#[test]
+fn removing_the_last_output_stops_the_session() {
+    let mut p = set_up_pending(Config::default());
+
+    let output = p.f.niri_output(1);
+    p.f.niri().remove_output(&output);
+    p.f.double_roundtrip(p.client);
+
+    assert_stopped(&mut p);
+}
+
+#[test]
+fn a_title_blocked_a_moment_ago_yields_no_pixels() {
+    let config = Config::parse_mem(
+        r#"
+        window-rule {
+            match title="secret"
+            block-out-from "screencast"
+        }
+        "#,
+    )
+    .unwrap();
+    let (mut f, client, surface, id, capture, _, _) = set_up_red_with(config);
+    let buffer = capture.shm_buffer(&mut f, 100, 100, 400, 0, wl_shm::Format::Argb8888);
+    let handle = capture.handle(id);
+    let qh = f.client(client).qh.clone();
+    let session_probe = Arc::new(Mutex::new(Probe::default()));
+    let frame_probe = Arc::new(Mutex::new(FrameProbe::default()));
+
+    // The new title and the whole capture go to niri in one flush.
+    f.client(client).window(&surface).set_title("secret");
+    {
+        let bound = capture.data.0.lock().unwrap();
+        let sources = bound.source_manager.as_ref().expect("no source manager");
+        let copies = bound.copy_manager.as_ref().expect("no copy manager");
+        let source = sources.create_source(&handle, &qh, ());
+        let session = copies.create_session(&source, Options::empty(), &qh, session_probe.clone());
+        let frame = session.create_frame(&qh, frame_probe.clone());
+        frame.attach_buffer(&buffer.buffer);
+        frame.capture();
+    }
+    f.double_roundtrip(client);
+
+    assert_refused(&session_probe);
+    assert!(!frame_probe.lock().unwrap().ready);
+    assert_untouched(&buffer);
+}
+
+#[test]
+fn a_flagged_rule_refuses_a_new_session() {
+    let (mut f, _, _, id, capture, _, _) = set_up_red_with(flagged_rule());
+
+    flag_the_window(&mut f);
+    let probe = capture.session(&mut f, id);
+
+    assert_refused(&probe);
+}
+
+#[test]
+fn a_flagged_rule_stops_a_frame() {
+    let (mut f, _, _, _, capture, session, session_probe) = set_up_red_with(flagged_rule());
+    let buffer = capture.shm_buffer(&mut f, 100, 100, 400, 0, wl_shm::Format::Argb8888);
+
+    flag_the_window(&mut f);
+    let (_frame, frame_probe) = capture.frame(&mut f, &session, &buffer);
+
+    assert!(session_probe.lock().unwrap().stopped);
+    assert_failed(&frame_probe, FailureReason::Stopped);
+    assert_untouched(&buffer);
+}
+
+#[test]
+fn a_flagged_rule_stops_a_pending_frame_on_commit() {
+    let mut p = set_up_pending(flagged_rule());
+
+    flag_the_window(&mut p.f);
+    p.f.client(p.client).window(&p.surface).commit();
+    p.f.double_roundtrip(p.client);
+
+    assert_stopped(&mut p);
+}
+
+#[test]
+fn a_pending_frame_whose_buffer_was_destroyed_fails() {
+    let mut p = set_up_pending(Config::default());
+
+    p.buffer.buffer.destroy();
+    p.f.client(p.client).window(&p.surface).commit();
+    p.f.double_roundtrip(p.client);
+
+    assert_failed(&p.frame_probe, FailureReason::BufferConstraints);
+    assert_untouched(&p.buffer);
+    assert!(!p.session_probe.lock().unwrap().stopped);
+}
+
+#[test]
+fn destroying_the_session_or_the_client_with_a_pending_frame_cleans_up() {
+    let mut p = set_up_pending(Config::default());
+    assert_eq!(p.f.niri().window_capture.session_count(), 1);
+
+    p.session.destroy();
+    p.f.double_roundtrip(p.client);
+    assert_eq!(p.f.niri().window_capture.session_count(), 0);
+
+    // A second client leaves without destroying anything.
+    let other = p.f.add_client();
+    let capture = Capture::new(&mut p.f, other);
+    let (session, _) = capture.open(&mut p.f, p.id);
+    let buffer = capture.shm_buffer(&mut p.f, 100, 100, 400, 0, wl_shm::Format::Argb8888);
+    let (_, first) = capture.frame(&mut p.f, &session, &buffer);
+    assert_ready(&first);
+    let (_, second) = capture.frame(&mut p.f, &session, &buffer);
+    assert_waiting(&second);
+    assert_eq!(p.f.niri().window_capture.session_count(), 1);
+
+    disconnect(&mut p.f, other);
+    assert_eq!(p.f.niri().window_capture.session_count(), 0);
+
+    // The window's next commit finds nothing left to serve.
+    p.f.client(p.client).window(&p.surface).commit();
+    p.f.double_roundtrip(p.client);
 }
 
 impl Dispatch<WlRegistry, Arc<CaptureData>> for State {

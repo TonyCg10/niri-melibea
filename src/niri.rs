@@ -854,6 +854,7 @@ impl State {
         self.ipc_refresh_casts();
 
         self.niri.refresh_window_rules();
+        self.refresh_window_capture();
         self.refresh_ipc_outputs();
         self.ipc_refresh_layout();
         self.ipc_refresh_interactive_move();

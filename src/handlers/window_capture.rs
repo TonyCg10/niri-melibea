@@ -58,6 +58,12 @@ impl WindowCapture {
             sessions: Vec::new(),
         }
     }
+
+    /// How many sessions are open.
+    #[cfg(test)]
+    pub fn session_count(&self) -> usize {
+        self.sessions.len()
+    }
 }
 
 impl State {
@@ -97,8 +103,29 @@ fn constraints(size: Size<i32, Physical>) -> BufferConstraints {
 }
 
 impl State {
+    /// Stops every session whose window may no longer be captured, without waiting for its client
+    /// to ask again.
+    pub fn refresh_window_capture(&mut self) {
+        for index in (0..self.niri.window_capture.sessions.len()).rev() {
+            let window = self.niri.window_capture.sessions[index].window;
+            if self.capturable_window(window).is_none() {
+                // Dropping the session fails its pending frame with `stopped`.
+                self.niri.window_capture.sessions.remove(index);
+            }
+        }
+    }
+
     /// Marks the sessions on `window` dirty and serves their pending frames.
     pub fn window_capture_committed(&mut self, window: MappedId) {
+        let sessions = &self.niri.window_capture.sessions;
+        if sessions
+            .iter()
+            .any(|entry| entry.window == window && entry.pending.is_some())
+        {
+            // The rule must not judge by window rules still waiting for the next refresh.
+            self.niri.refresh_window_rules();
+        }
+
         for index in (0..self.niri.window_capture.sessions.len()).rev() {
             let entry = &mut self.niri.window_capture.sessions[index];
             if entry.window != window {
@@ -194,6 +221,8 @@ impl ImageCopyCaptureHandler for State {
 
     fn capture_constraints(&mut self, source: &ImageCaptureSource) -> Option<BufferConstraints> {
         let &CaptureWindow(window) = source.user_data().get()?;
+        // The rule must not judge by window rules still waiting for the next refresh.
+        self.niri.refresh_window_rules();
         let (size, _) = self.capturable_window(window)?;
         Some(constraints(size))
     }
@@ -214,6 +243,9 @@ impl ImageCopyCaptureHandler for State {
     }
 
     fn frame(&mut self, session: &SessionRef, frame: Frame) {
+        // The rule must not judge by window rules still waiting for the next refresh.
+        self.niri.refresh_window_rules();
+
         let sessions = &self.niri.window_capture.sessions;
         let Some(index) = sessions.iter().position(|entry| entry.session == *session) else {
             frame.fail(FailureReason::Stopped);
