@@ -53,6 +53,7 @@ pub mod specular;
 pub mod surface;
 pub mod suspended;
 pub mod texture;
+pub mod window_capture;
 pub mod xray;
 
 /// A rendering context.

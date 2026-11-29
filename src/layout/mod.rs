@@ -6110,6 +6110,13 @@ impl<W: LayoutElement> Layout<W> {
             .map(|minimized| minimized.removed.tile.window())
     }
 
+    /// Every minimized window, mutably: `with_windows_mut` does not reach them.
+    pub fn minimized_windows_mut(&mut self) -> impl Iterator<Item = &mut W> {
+        self.minimized
+            .iter_mut()
+            .map(|minimized| minimized.removed.tile.window_mut())
+    }
+
     /// Public family root for one minimized root or descendant.
     pub fn minimized_group_leader(&self, window: &W::Id) -> Option<&W> {
         let group_leader = &self

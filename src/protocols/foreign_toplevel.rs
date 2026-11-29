@@ -90,6 +90,14 @@ impl ForeignToplevelManagerState {
             toplevels: HashMap::new(),
         }
     }
+
+    /// The window behind an ext-foreign-toplevel handle, until it closes.
+    pub fn identifier_of(&self, handle: &ExtForeignToplevelHandleV1) -> Option<MappedId> {
+        self.toplevels
+            .values()
+            .find(|data| data.ext_list_instances.contains(handle))
+            .map(|data| data.identifier)
+    }
 }
 
 pub fn refresh(state: &mut State) {
