@@ -96,6 +96,14 @@ fn capturable_window<'a>(
     (size.w > 0 && size.h > 0).then_some((mapped, size, scale))
 }
 
+impl CaptureSession {
+    /// Whether the session announced a size other than the window's picture has now.
+    fn is_stale(&self, size: Size<i32, Physical>) -> bool {
+        let announced = self.session.current_constraints().map(|c| c.size);
+        announced != Some(Size::from((size.w, size.h)))
+    }
+}
+
 fn constraints(size: Size<i32, Physical>) -> BufferConstraints {
     BufferConstraints {
         size: Size::from((size.w, size.h)),
@@ -105,14 +113,32 @@ fn constraints(size: Size<i32, Physical>) -> BufferConstraints {
 }
 
 impl State {
-    /// Stops every session whose window may no longer be captured, without waiting for its client
+    /// Stops every session whose window may no longer be captured, and sends new constraints to a
+    /// waiting session whose window changed size without a commit, without waiting for its client
     /// to ask again.
     pub fn refresh_window_capture(&mut self) {
         let niri = &mut self.niri;
+        if niri.window_capture.sessions.is_empty() {
+            return;
+        }
+
         // Dropping a session fails its pending frame with `stopped`.
         niri.window_capture.sessions.retain(|entry| {
             capturable_window(&niri.lock_state, &niri.layout, entry.window).is_some()
         });
+
+        // A size or scale change without a commit: serving sends the new constraints and fails the
+        // waiting frame. Serving only removes the entry it serves, so go from the end.
+        for index in (0..niri.window_capture.sessions.len()).rev() {
+            let niri = &self.niri;
+            let entry = &niri.window_capture.sessions[index];
+            let stale = entry.pending.is_some()
+                && capturable_window(&niri.lock_state, &niri.layout, entry.window)
+                    .is_some_and(|(_, size, _)| entry.is_stale(size));
+            if stale {
+                self.serve_window_capture(index);
+            }
+        }
     }
 
     /// Marks the sessions on `window` dirty and serves their pending frames.
@@ -155,8 +181,7 @@ impl State {
             return;
         };
 
-        let current = entry.session.current_constraints().map(|c| c.size);
-        if current != Some(Size::from((size.w, size.h))) {
+        if entry.is_stale(size) {
             entry.session.update_constraints(constraints(size));
             frame.fail(FailureReason::BufferConstraints);
             return;
@@ -244,13 +269,13 @@ impl ImageCopyCaptureHandler for State {
         };
 
         let window = sessions[index].window;
-        if capturable_window(&niri.lock_state, &niri.layout, window).is_none() {
+        let Some((_, size, _)) = capturable_window(&niri.lock_state, &niri.layout, window) else {
             // Drop the session while the frame is alive, so the frame ends `stopped`, not
             // `unknown`.
             sessions.remove(index);
             frame.fail(FailureReason::Stopped);
             return;
-        }
+        };
 
         let entry = &mut sessions[index];
         if entry.pending.is_some() {
@@ -258,7 +283,9 @@ impl ImageCopyCaptureHandler for State {
             return;
         }
 
-        let wait = entry.served && !entry.dirty;
+        // A size or scale change since the constraints is news to the client even without a
+        // commit.
+        let wait = entry.served && !entry.dirty && !entry.is_stale(size);
         entry.pending = Some(frame);
         if !wait {
             self.serve_window_capture(index);

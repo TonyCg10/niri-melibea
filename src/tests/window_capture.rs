@@ -1127,6 +1127,45 @@ fn a_restored_parent_is_judged_by_the_reloaded_rules() {
     assert_untouched(&buffer);
 }
 
+fn scale_2() -> Config {
+    Config::parse_mem(r#"output "headless-1" { scale 2.0; }"#).unwrap()
+}
+
+#[test]
+fn a_frame_after_a_scale_change_gets_new_constraints() {
+    let (mut f, client, _, _, capture, session, session_probe) = set_up_red_with(Config::default());
+    let buffer = capture.shm_buffer(&mut f, 100, 100, 400, 0, wl_shm::Format::Argb8888);
+    let (_, first) = capture.frame(&mut f, &session, &buffer);
+    assert_ready(&first);
+
+    f.niri_state().reload_config(Ok(scale_2()));
+    f.double_roundtrip(client);
+    let second_buffer = capture.shm_buffer(&mut f, 100, 100, 400, 0, wl_shm::Format::Argb8888);
+    let (_, second) = capture.frame(&mut f, &session, &second_buffer);
+
+    assert_failed(&second, FailureReason::BufferConstraints);
+    assert_untouched(&second_buffer);
+    let probe = session_probe.lock().unwrap();
+    assert_eq!(probe.size, Some((200, 200)));
+    assert_eq!(probe.done, 2);
+    assert!(!probe.stopped);
+}
+
+#[test]
+fn a_pending_frame_fails_when_the_scale_changes() {
+    let mut p = set_up_pending(Config::default());
+
+    p.f.niri_state().reload_config(Ok(scale_2()));
+    p.f.double_roundtrip(p.client);
+
+    assert_failed(&p.frame_probe, FailureReason::BufferConstraints);
+    assert_untouched(&p.buffer);
+    let probe = p.session_probe.lock().unwrap();
+    assert_eq!(probe.size, Some((200, 200)));
+    assert_eq!(probe.done, 2);
+    assert!(!probe.stopped);
+}
+
 impl Dispatch<WlRegistry, Arc<CaptureData>> for State {
     fn event(
         _state: &mut Self,
