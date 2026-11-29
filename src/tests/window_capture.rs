@@ -237,6 +237,11 @@ impl ShmBuffer {
         }
     }
 
+    /// Overwrites the pool from its start.
+    fn write(&self, bytes: &[u8]) {
+        self.file.write_all_at(bytes, 0).unwrap();
+    }
+
     /// The whole pool.
     fn bytes(&self) -> Vec<u8> {
         let mut bytes = vec![0; self.len];
@@ -1164,6 +1169,49 @@ fn a_pending_frame_fails_when_the_scale_changes() {
     assert_eq!(probe.size, Some((200, 200)));
     assert_eq!(probe.done, 2);
     assert!(!probe.stopped);
+}
+
+#[test]
+fn a_frame_keeps_the_window_s_orientation() {
+    let (mut f, client, surface, _, capture, session) = set_up_red();
+
+    // Green in the top-left quarter, red elsewhere.
+    let picture = capture.shm_buffer(&mut f, 100, 100, 400, 0, wl_shm::Format::Argb8888);
+    let mut pattern = Vec::with_capacity(400 * 100);
+    for y in 0..100 {
+        for x in 0..100 {
+            let pixel = if x < 50 && y < 50 {
+                GREEN_BYTES
+            } else {
+                RED_BYTES
+            };
+            pattern.extend_from_slice(&pixel);
+        }
+    }
+    picture.write(&pattern);
+    let window = f.client(client).window(&surface);
+    window.surface.attach(Some(&picture.buffer), 0, 0);
+    window.surface.damage_buffer(0, 0, 100, 100);
+    window.commit();
+    f.double_roundtrip(client);
+
+    let buffer = capture.shm_buffer(&mut f, 100, 100, 400, 0, wl_shm::Format::Argb8888);
+    let (_frame, probe) = capture.frame(&mut f, &session, &buffer);
+
+    assert_ready(&probe);
+    let bytes = buffer.bytes();
+    let pixel =
+        |x: usize, y: usize| -> [u8; 4] { bytes[y * 400 + x * 4..][..4].try_into().unwrap() };
+    for (x, y, expected) in [
+        (0, 0, GREEN_BYTES),
+        (49, 49, GREEN_BYTES),
+        (50, 50, RED_BYTES),
+        (99, 0, RED_BYTES),
+        (0, 99, RED_BYTES),
+        (99, 99, RED_BYTES),
+    ] {
+        assert_eq!(pixel(x, y), expected, "pixel ({x}, {y})");
+    }
 }
 
 impl Dispatch<WlRegistry, Arc<CaptureData>> for State {
