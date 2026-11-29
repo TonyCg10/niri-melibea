@@ -16,7 +16,7 @@ use smithay::wayland::image_copy_capture::{
 use smithay::{delegate_image_capture_source, delegate_image_copy_capture};
 
 use crate::delegate_toplevel_capture_source;
-use crate::layout::LayoutElement as _;
+use crate::layout::{Layout, LayoutElement as _};
 use crate::niri::{LockState, State};
 use crate::protocols::toplevel_capture_source::{
     CaptureWindow, ToplevelCaptureSourceHandler, ToplevelCaptureSourceState,
@@ -24,6 +24,7 @@ use crate::protocols::toplevel_capture_source::{
 use crate::render_helpers::window_capture::{render_window_to_shm, CaptureError};
 use crate::utils::get_monotonic_time;
 use crate::window::mapped::MappedId;
+use crate::window::Mapped;
 
 pub struct WindowCapture {
     pub copy: ImageCopyCaptureState,
@@ -66,32 +67,33 @@ impl WindowCapture {
     }
 }
 
-impl State {
-    /// The one rule for what may be captured. For an allowed window, returns the size and scale of
-    /// its picture.
-    pub fn capturable_window(&self, id: MappedId) -> Option<(Size<i32, Physical>, Scale<f64>)> {
-        // A lock still waiting for its surfaces already refuses.
-        if !matches!(self.niri.lock_state, LockState::Unlocked) {
-            return None;
-        }
-
-        // Closed and minimized windows are not among the layout's windows.
-        let (monitor, mapped) = self
-            .niri
-            .layout
-            .windows()
-            .find(|(_, mapped)| mapped.id() == id)?;
-
-        // Either value blocks, also "screencast", which wlr-screencopy ignores.
-        if mapped.rules().block_out_from.is_some() {
-            return None;
-        }
-
-        // Without any output there is no monitor.
-        let scale = Scale::from(monitor?.output().current_scale().fractional_scale());
-        let size: Size<i32, Physical> = mapped.size().to_f64().to_physical_precise_round(scale);
-        (size.w > 0 && size.h > 0).then_some((size, scale))
+/// The one rule for what may be captured. For an allowed window, returns it with the size and scale
+/// of its picture.
+///
+/// It takes the two parts of niri it reads, so that its callers can change the sessions while they
+/// hold the window.
+fn capturable_window<'a>(
+    lock_state: &LockState,
+    layout: &'a Layout<Mapped>,
+    id: MappedId,
+) -> Option<(&'a Mapped, Size<i32, Physical>, Scale<f64>)> {
+    // A lock still waiting for its surfaces already refuses.
+    if !matches!(lock_state, LockState::Unlocked) {
+        return None;
     }
+
+    // Closed and minimized windows are not among the layout's windows.
+    let (monitor, mapped) = layout.windows().find(|(_, mapped)| mapped.id() == id)?;
+
+    // Either value blocks, also "screencast", which wlr-screencopy ignores.
+    if mapped.rules().block_out_from.is_some() {
+        return None;
+    }
+
+    // Without any output there is no monitor.
+    let scale = Scale::from(monitor?.output().current_scale().fractional_scale());
+    let size: Size<i32, Physical> = mapped.size().to_f64().to_physical_precise_round(scale);
+    (size.w > 0 && size.h > 0).then_some((mapped, size, scale))
 }
 
 fn constraints(size: Size<i32, Physical>) -> BufferConstraints {
@@ -106,13 +108,11 @@ impl State {
     /// Stops every session whose window may no longer be captured, without waiting for its client
     /// to ask again.
     pub fn refresh_window_capture(&mut self) {
-        for index in (0..self.niri.window_capture.sessions.len()).rev() {
-            let window = self.niri.window_capture.sessions[index].window;
-            if self.capturable_window(window).is_none() {
-                // Dropping the session fails its pending frame with `stopped`.
-                self.niri.window_capture.sessions.remove(index);
-            }
-        }
+        let niri = &mut self.niri;
+        // Dropping a session fails its pending frame with `stopped`.
+        niri.window_capture.sessions.retain(|entry| {
+            capturable_window(&niri.lock_state, &niri.layout, entry.window).is_some()
+        });
     }
 
     /// Marks the sessions on `window` dirty and serves their pending frames.
@@ -141,14 +141,16 @@ impl State {
     /// Serves the pending frame of the session at `index`, or drops the session if its window may
     /// no longer be captured.
     fn serve_window_capture(&mut self, index: usize) {
-        let window = self.niri.window_capture.sessions[index].window;
-        let Some((size, scale)) = self.capturable_window(window) else {
+        let niri = &mut self.niri;
+        let window = niri.window_capture.sessions[index].window;
+        let Some((mapped, size, scale)) = capturable_window(&niri.lock_state, &niri.layout, window)
+        else {
             // Dropping the session fails its pending frame with `stopped`.
-            self.niri.window_capture.sessions.remove(index);
+            niri.window_capture.sessions.remove(index);
             return;
         };
 
-        let entry = &mut self.niri.window_capture.sessions[index];
+        let entry = &mut niri.window_capture.sessions[index];
         let Some(frame) = entry.pending.take() else {
             return;
         };
@@ -159,17 +161,6 @@ impl State {
             frame.fail(FailureReason::BufferConstraints);
             return;
         }
-
-        let Some(mapped) = self
-            .niri
-            .layout
-            .windows()
-            .map(|(_, mapped)| mapped)
-            .find(|mapped| mapped.id() == window)
-        else {
-            frame.fail(FailureReason::Unknown);
-            return;
-        };
 
         let start = Instant::now();
         let buffer = frame.buffer();
@@ -182,7 +173,6 @@ impl State {
                 let damage = Rectangle::from_size(Size::from((size.w, size.h)));
                 frame.success(Transform::Normal, Some(vec![damage]), get_monotonic_time());
 
-                let entry = &mut self.niri.window_capture.sessions[index];
                 entry.served = true;
                 entry.dirty = false;
 
@@ -223,7 +213,7 @@ impl ImageCopyCaptureHandler for State {
         let &CaptureWindow(window) = source.user_data().get()?;
         // The rule must not judge by window rules still waiting for the next refresh.
         self.niri.refresh_window_rules();
-        let (size, _) = self.capturable_window(window)?;
+        let (_, size, _) = capturable_window(&self.niri.lock_state, &self.niri.layout, window)?;
         Some(constraints(size))
     }
 
@@ -246,21 +236,23 @@ impl ImageCopyCaptureHandler for State {
         // The rule must not judge by window rules still waiting for the next refresh.
         self.niri.refresh_window_rules();
 
-        let sessions = &self.niri.window_capture.sessions;
+        let niri = &mut self.niri;
+        let sessions = &mut niri.window_capture.sessions;
         let Some(index) = sessions.iter().position(|entry| entry.session == *session) else {
             frame.fail(FailureReason::Stopped);
             return;
         };
 
-        if self.capturable_window(sessions[index].window).is_none() {
+        let window = sessions[index].window;
+        if capturable_window(&niri.lock_state, &niri.layout, window).is_none() {
             // Drop the session while the frame is alive, so the frame ends `stopped`, not
             // `unknown`.
-            self.niri.window_capture.sessions.remove(index);
+            sessions.remove(index);
             frame.fail(FailureReason::Stopped);
             return;
         }
 
-        let entry = &mut self.niri.window_capture.sessions[index];
+        let entry = &mut sessions[index];
         if entry.pending.is_some() {
             frame.fail(FailureReason::Unknown);
             return;

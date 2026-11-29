@@ -109,6 +109,17 @@ impl Capture {
 
     /// Opens a capture session on the window niri knows as `id` and keeps its proxy.
     fn open(&self, f: &mut Fixture, id: u64) -> (ExtImageCopyCaptureSessionV1, Arc<Mutex<Probe>>) {
+        let opened = self.create_session(f, id);
+        f.double_roundtrip(self.client);
+        opened
+    }
+
+    /// Asks for a capture session without letting niri read the request yet.
+    fn create_session(
+        &self,
+        f: &mut Fixture,
+        id: u64,
+    ) -> (ExtImageCopyCaptureSessionV1, Arc<Mutex<Probe>>) {
         let handle = self.handle(id);
         let probe = Arc::new(Mutex::new(Probe::default()));
 
@@ -120,7 +131,6 @@ impl Capture {
             let source = sources.create_source(&handle, &qh, ());
             copies.create_session(&source, Options::empty(), &qh, probe.clone())
         };
-        f.double_roundtrip(self.client);
 
         (session, probe)
     }
@@ -148,12 +158,23 @@ impl Capture {
         session: &ExtImageCopyCaptureSessionV1,
         buffer: &ShmBuffer,
     ) -> (ExtImageCopyCaptureFrameV1, Arc<Mutex<FrameProbe>>) {
+        let requested = self.request_frame(f, session, buffer);
+        f.double_roundtrip(self.client);
+        requested
+    }
+
+    /// Asks for a frame without letting niri read the request yet.
+    fn request_frame(
+        &self,
+        f: &mut Fixture,
+        session: &ExtImageCopyCaptureSessionV1,
+        buffer: &ShmBuffer,
+    ) -> (ExtImageCopyCaptureFrameV1, Arc<Mutex<FrameProbe>>) {
         let qh = f.client(self.client).qh.clone();
         let probe = Arc::new(Mutex::new(FrameProbe::default()));
         let frame = session.create_frame(&qh, probe.clone());
         frame.attach_buffer(&buffer.buffer);
         frame.capture();
-        f.double_roundtrip(self.client);
         (frame, probe)
     }
 
@@ -342,6 +363,19 @@ fn assert_stopped(pending: &mut Pending) {
     assert_failed(&pending.frame_probe, FailureReason::Stopped);
     assert_untouched(&pending.buffer);
     assert_eq!(pending.f.niri().window_capture.session_count(), 0);
+}
+
+/// Blocks windows titled "secret", a rule that matches as soon as niri reads the title.
+fn secret_rule() -> Config {
+    Config::parse_mem(
+        r#"
+        window-rule {
+            match title="secret"
+            block-out-from "screencast"
+        }
+        "#,
+    )
+    .unwrap()
 }
 
 /// Blocks windows that are the target of a window cast: a rule niri only flags for its next
@@ -789,16 +823,7 @@ fn minimizing_stops_the_session() {
 
 #[test]
 fn a_rule_that_starts_to_match_stops_the_session() {
-    let config = Config::parse_mem(
-        r#"
-        window-rule {
-            match title="secret"
-            block-out-from "screencast"
-        }
-        "#,
-    )
-    .unwrap();
-    let mut p = set_up_pending(config);
+    let mut p = set_up_pending(secret_rule());
 
     let window = p.f.client(p.client).window(&p.surface);
     window.set_title("secret");
@@ -842,34 +867,13 @@ fn removing_the_last_output_stops_the_session() {
 
 #[test]
 fn a_title_blocked_a_moment_ago_yields_no_pixels() {
-    let config = Config::parse_mem(
-        r#"
-        window-rule {
-            match title="secret"
-            block-out-from "screencast"
-        }
-        "#,
-    )
-    .unwrap();
-    let (mut f, client, surface, id, capture, _, _) = set_up_red_with(config);
+    let (mut f, client, surface, id, capture, _, _) = set_up_red_with(secret_rule());
     let buffer = capture.shm_buffer(&mut f, 100, 100, 400, 0, wl_shm::Format::Argb8888);
-    let handle = capture.handle(id);
-    let qh = f.client(client).qh.clone();
-    let session_probe = Arc::new(Mutex::new(Probe::default()));
-    let frame_probe = Arc::new(Mutex::new(FrameProbe::default()));
 
     // The new title and the whole capture go to niri in one flush.
     f.client(client).window(&surface).set_title("secret");
-    {
-        let bound = capture.data.0.lock().unwrap();
-        let sources = bound.source_manager.as_ref().expect("no source manager");
-        let copies = bound.copy_manager.as_ref().expect("no copy manager");
-        let source = sources.create_source(&handle, &qh, ());
-        let session = copies.create_session(&source, Options::empty(), &qh, session_probe.clone());
-        let frame = session.create_frame(&qh, frame_probe.clone());
-        frame.attach_buffer(&buffer.buffer);
-        frame.capture();
-    }
+    let (session, session_probe) = capture.create_session(&mut f, id);
+    let (_frame, frame_probe) = capture.request_frame(&mut f, &session, &buffer);
     f.double_roundtrip(client);
 
     assert_refused(&session_probe);

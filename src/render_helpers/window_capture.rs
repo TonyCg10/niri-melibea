@@ -70,10 +70,12 @@ pub fn render_window_to_shm(
 ) -> Result<(), CaptureError> {
     let _span = tracy_client::span!("render_window_to_shm");
 
-    // Check the buffer before spending a render on it.
+    // A destroyed buffer still hands out its pool, so ask the object. Nothing is dispatched until
+    // this function returns, so the answer holds for the copy below.
     if !buffer.is_alive() {
         return Err(CaptureError::Buffer);
     }
+    // Check the buffer before spending a render on it.
     shm::with_buffer_contents(buffer, |_, len, data| layout(&data, len, size))
         .ok()
         .flatten()
