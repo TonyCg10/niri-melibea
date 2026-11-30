@@ -959,10 +959,11 @@ Override the background effect options for this window.
 - `blur`: set to `true` to enable blur behind this window, or `false` to force-disable it.
 - `noise`: amount of pixel noise added to the background (helps with color banding from blur).
 - `saturation`: color saturation of the background (`0` is desaturated, `1` is normal, `2` is 200% saturation).
-- `falloff-inner`: distance in logical pixels from the bottom-left corner of the window's clip geometry up to which the blur keeps full strength.
-- `falloff-outer`: distance in logical pixels from the same corner where the blur ends. Between the two distances the blur fades out.
+- `falloff-inner`: distance in logical pixels, measured as `falloff-from` says, up to which the blur keeps full strength.
+- `falloff-outer`: distance in logical pixels, measured the same way, where the blur ends. Between the two distances the blur fades out.
+- `falloff-from`: Melibea fork. `"corner"` (the default): the two distances are measured from the bottom-left corner of the window's clip geometry. `"left"`: from its left edge, so the blur is a band.
 
-Set `falloff-inner` and `falloff-outer` together, with `falloff-inner` smaller than `falloff-outer`. With only one of them, niri logs a warning and draws the blur without falloff.
+Set `falloff-inner` and `falloff-outer` together (`falloff-from` does nothing without both), with `falloff-inner` smaller than `falloff-outer`. With only one of them, niri logs a warning and draws the blur without falloff.
 Set `xray false` with the falloff; xray is on by default. The xray effect draws the workspace background and the backdrop as separate layers, and where both show (the overview, a workspace switch, a translucent workspace `background-color`) the fade band blends them wrong.
 
 See the [window effects page](./Window-Effects.md) for an overview of background effects.

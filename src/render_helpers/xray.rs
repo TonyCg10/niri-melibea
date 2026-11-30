@@ -14,7 +14,7 @@ use smithay::utils::user_data::UserDataMap;
 use smithay::utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Size, Transform};
 
 use crate::backend::tty::{TtyFrame, TtyRenderer, TtyRendererError};
-use crate::render_helpers::background_effect::RenderParams;
+use crate::render_helpers::background_effect::{FalloffUniform, RenderParams};
 use crate::render_helpers::effect_buffer::EffectBuffer;
 use crate::render_helpers::renderer::AsGlesFrame as _;
 use crate::render_helpers::shaders::{mat3_uniform, Shaders};
@@ -79,7 +79,7 @@ pub struct XrayElement {
     blur: bool,
     noise: f32,
     saturation: f32,
-    falloff: [f32; 2],
+    falloff: FalloffUniform,
     bg_color: Color32F,
     program: Option<GlesTexProgram>,
 }
@@ -103,7 +103,7 @@ impl Xray {
         blur: bool,
         noise: f32,
         saturation: f32,
-        falloff: [f32; 2],
+        falloff: FalloffUniform,
         push: &mut dyn FnMut(XrayElement),
     ) {
         let program = Shaders::get(ctx.renderer).postprocess_and_clip.clone();
@@ -254,8 +254,9 @@ impl Xray {
                 blur,
                 noise,
                 saturation,
-                // Clip geometry here is in zoomed backdrop coordinates, like the corner radius.
-                falloff: falloff.map(|x| x * zoom as f32),
+                // Clip geometry here is in zoomed backdrop coordinates, like the corner radius. The radii
+                // scale with it; the shape does not.
+                falloff: falloff.scaled(zoom as f32),
                 bg_color: self.backdrop_color,
                 program: program.clone(),
             };
@@ -265,7 +266,7 @@ impl Xray {
 }
 
 impl XrayElement {
-    fn compute_uniforms(&self) -> [Uniform<'static>; 8] {
+    fn compute_uniforms(&self) -> [Uniform<'static>; 9] {
         [
             Uniform::new("niri_scale", self.scale),
             Uniform::new("geo_size", <[f32; 2]>::from(self.clip_geo_size)),
@@ -274,7 +275,8 @@ impl XrayElement {
             Uniform::new("noise", self.noise),
             Uniform::new("saturation", self.saturation),
             Uniform::new("bg_color", self.bg_color.components()),
-            Uniform::new("falloff", self.falloff),
+            Uniform::new("falloff", self.falloff.radii),
+            Uniform::new("falloff_from", self.falloff.from),
         ]
     }
 }

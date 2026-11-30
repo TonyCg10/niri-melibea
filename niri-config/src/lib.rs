@@ -1050,6 +1050,7 @@ mod tests {
                     offset 5
                     falloff-inner 94
                     falloff-outer 156
+                    falloff-from "left"
                 }
             }
 
@@ -2123,6 +2124,7 @@ mod tests {
                         specular_bottom: None,
                         falloff_inner: None,
                         falloff_outer: None,
+                        falloff_from: None,
                     },
                     popups: PopupsRule {
                         opacity: None,
@@ -2139,6 +2141,7 @@ mod tests {
                             specular_bottom: None,
                             falloff_inner: None,
                             falloff_outer: None,
+                            falloff_from: None,
                         },
                     },
                 },
@@ -2206,6 +2209,9 @@ mod tests {
                                 156.0,
                             ),
                         ),
+                        falloff_from: Some(
+                            Left,
+                        ),
                     },
                     popups: PopupsRule {
                         opacity: None,
@@ -2222,6 +2228,7 @@ mod tests {
                             specular_bottom: None,
                             falloff_inner: None,
                             falloff_outer: None,
+                            falloff_from: None,
                         },
                     },
                 },
