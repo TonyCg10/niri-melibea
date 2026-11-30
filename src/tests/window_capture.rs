@@ -1232,6 +1232,27 @@ fn a_second_minimize_gives_a_second_picture() {
 }
 
 #[test]
+fn a_second_minimize_with_no_refresh_between_gives_a_second_picture() {
+    let (mut f, client, _, id, capture, session) = set_up_red();
+    minimize(&mut f, client, id);
+    assert_red_frame(&mut f, &capture, &session);
+
+    // Both in one dispatch: no refresh sees the window restored.
+    let state = f.niri_state();
+    state.run_ipc_action(Action::RestoreWindow {
+        id,
+        transition: None,
+    });
+    state.run_ipc_action(Action::MinimizeWindow {
+        id: Some(id),
+        transition: None,
+    });
+    f.double_roundtrip(client);
+
+    assert_red_frame(&mut f, &capture, &session);
+}
+
+#[test]
 fn a_wrong_buffer_for_a_minimized_window_can_be_retried() {
     let (mut f, client) = set_up_rendering();
     let (_, id) = map_red_window(&mut f, client, "plain");

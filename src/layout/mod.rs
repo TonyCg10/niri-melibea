@@ -349,6 +349,8 @@ pub struct Layout<W: LayoutElement> {
     /// handling, but are excluded from rendering, focus, overview and normal
     /// window iteration.
     minimized: Vec<MinimizedTile<W>>,
+    /// The serial of the last tile held minimized.
+    minimize_serial: u64,
     /// Whether the layout should draw as active.
     ///
     /// This normally indicates that the layout has keyboard focus, but not always. E.g. when the
@@ -555,6 +557,9 @@ struct MinimizedTile<W: LayoutElement> {
     workspace_id: WorkspaceId,
     /// Surviving relationships to prefer over a raw layout index.
     restore_anchor: RestoreAnchor<W::Id>,
+    /// Which minimize this is: no two holds share it, so a restore followed by a minimize is
+    /// seen as a new one even with no refresh between them.
+    serial: u64,
 }
 
 /// Where a tile leaving the visible layout returns to on restore.
@@ -886,6 +891,7 @@ impl<W: LayoutElement> Layout<W> {
         Self {
             monitor_set: MonitorSet::NoOutputs { workspaces: vec![] },
             minimized: Vec::new(),
+            minimize_serial: 0,
             is_active: true,
             last_active_workspace_id: HashMap::new(),
             interactive_move: None,
@@ -913,6 +919,7 @@ impl<W: LayoutElement> Layout<W> {
         Self {
             monitor_set: MonitorSet::NoOutputs { workspaces },
             minimized: Vec::new(),
+            minimize_serial: 0,
             is_active: true,
             last_active_workspace_id: HashMap::new(),
             interactive_move: None,
@@ -1680,7 +1687,9 @@ impl<W: LayoutElement> Layout<W> {
         placement: RestorePlacement<W::Id>,
     ) {
         removed.tile.stop_move_animations();
+        self.minimize_serial += 1;
         self.minimized.push(MinimizedTile {
+            serial: self.minimize_serial,
             removed,
             group_leader,
             output_name: placement.output_name,
@@ -6160,11 +6169,12 @@ impl<W: LayoutElement> Layout<W> {
             .map(|minimized| minimized.removed.tile.window())
     }
 
-    /// Every minimized window, descendants included, with the scale its held tile last had.
-    pub fn minimized_windows_with_scales(&self) -> impl Iterator<Item = (&W, f64)> {
+    /// Every minimized window, descendants included, with the scale its held tile last had and
+    /// the serial of its minimize.
+    pub fn minimized_windows_with_scales(&self) -> impl Iterator<Item = (&W, f64, u64)> {
         self.minimized.iter().map(|minimized| {
             let tile = &minimized.removed.tile;
-            (tile.window(), tile.scale())
+            (tile.window(), tile.scale(), minimized.serial)
         })
     }
 

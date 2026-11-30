@@ -45,9 +45,9 @@ struct CaptureSession {
     served: bool,
     /// Whether the window committed since the last served frame.
     dirty: bool,
-    /// Whether the window was minimized when its last frame was served: the one picture this
-    /// session gets until the window is seen restored.
-    minimized_served: bool,
+    /// The minimize whose picture this session had: the one it gets of that minimize. `None`
+    /// when its last frame was of the visible window.
+    minimized_served: Option<u64>,
 }
 
 impl WindowCapture {
@@ -75,8 +75,9 @@ struct Capturable<'a> {
     mapped: &'a Mapped,
     size: Size<i32, Physical>,
     scale: Scale<f64>,
-    /// Whether the window is held minimized, where a session gets one picture of it.
-    minimized: bool,
+    /// The serial of its minimize when the window is held minimized, where a session gets one
+    /// picture of it.
+    minimized: Option<u64>,
 }
 
 /// The one rule for what may be captured.
@@ -98,13 +99,13 @@ fn capturable_window<'a>(
     let (mapped, scale, minimized) = match layout.windows().find(|(_, mapped)| mapped.id() == id) {
         Some((monitor, mapped)) => {
             let scale = monitor.map(|monitor| monitor.output().current_scale().fractional_scale());
-            (mapped, scale, false)
+            (mapped, scale, None)
         }
         None => {
-            let (mapped, scale) = layout
+            let (mapped, scale, serial) = layout
                 .minimized_windows_with_scales()
-                .find(|(mapped, _)| mapped.id() == id)?;
-            (mapped, Some(scale), true)
+                .find(|(mapped, ..)| mapped.id() == id)?;
+            (mapped, Some(scale), Some(serial))
         }
     };
 
@@ -166,11 +167,11 @@ impl State {
             else {
                 continue;
             };
-            if !capturable.minimized {
-                entry.minimized_served = false;
+            if capturable.minimized.is_none() {
+                entry.minimized_served = None;
             }
             let serve = entry.pending.is_some()
-                && (capturable.minimized || entry.is_stale(capturable.size));
+                && (capturable.minimized.is_some() || entry.is_stale(capturable.size));
             if serve {
                 self.serve_window_capture(index);
             }
@@ -298,7 +299,7 @@ impl ImageCopyCaptureHandler for State {
             window,
             served: false,
             dirty: false,
-            minimized_served: false,
+            minimized_served: None,
         });
     }
 
@@ -331,8 +332,8 @@ impl ImageCopyCaptureHandler for State {
             return;
         }
 
-        if minimized {
-            if entry.minimized_served {
+        if minimized.is_some() {
+            if entry.minimized_served == minimized {
                 // The session had its one picture of this minimize. Same order as above.
                 sessions.remove(index);
                 frame.fail(FailureReason::Stopped);
@@ -344,7 +345,7 @@ impl ImageCopyCaptureHandler for State {
             self.serve_window_capture(index);
             return;
         }
-        entry.minimized_served = false;
+        entry.minimized_served = None;
 
         // A size or scale change since the constraints is news to the client even without a
         // commit.
