@@ -203,6 +203,19 @@ impl IpcServer {
         self.move_snapshot.borrow().clone()
     }
 
+    /// Whether an IPC client would currently see a window covering the strip of `output`.
+    #[cfg(test)]
+    pub fn shelf_record(&self, output: &str) -> Option<bool> {
+        let state = self.event_stream_state.borrow();
+        state.minimize_shelf.covered.get(output).copied()
+    }
+
+    /// The initial burst a new event stream client would receive.
+    #[cfg(test)]
+    pub fn replicated_for_test(&self) -> Vec<Event> {
+        self.event_stream_state.borrow().replicate()
+    }
+
     /// The minimized-window record an IPC client would currently see.
     pub fn minimized_record(&self, id: u64) -> Option<niri_ipc::MinimizedWindow> {
         let state = self.event_stream_state.borrow();
@@ -797,6 +810,14 @@ fn validate_action(action: &Action) -> Result<(), String> {
         }
     }
 
+    if let Action::SetMinimizeDropAnchor { anchor } = action {
+        if !anchor.is_well_formed() {
+            return Err(String::from(
+                "anchor needs an output name and a finite rectangle with positive width and height",
+            ));
+        }
+    }
+
     if let Action::LoadConfigFile { path: Some(path) } = action {
         let p = Path::new(path);
         if !p.is_file() {
@@ -1187,6 +1208,43 @@ impl State {
         }
     }
 
+    /// Reports, per output, whether a window covers the minimize shelf. Does nothing without the
+    /// `minimize-shelf` config block, and empties what was kept when the block goes away.
+    pub fn ipc_refresh_minimize_shelf(&mut self) {
+        let Some(server) = &self.niri.ipc_server else {
+            return;
+        };
+
+        let mut state = server.event_stream_state.borrow_mut();
+        let state = &mut state.minimize_shelf;
+
+        let Some(shelf) = self.niri.config.borrow().minimize_shelf else {
+            state.covered.clear();
+            return;
+        };
+
+        let now: Vec<_> = self
+            .niri
+            .layout
+            .minimize_shelf_covered(shelf.width.0)
+            .collect();
+
+        // Outputs that went away are forgotten without an event.
+        state
+            .covered
+            .retain(|name, _| now.iter().any(|(output, _)| output == name));
+
+        for (output, covered) in now {
+            if state.covered.get(&output) == Some(&covered) {
+                continue;
+            }
+
+            let event = Event::MinimizeShelfChanged { output, covered };
+            state.apply(event.clone());
+            server.send_event(event);
+        }
+    }
+
     pub fn ipc_binding_mode_changed(&mut self) {
         let Some(server) = &self.niri.ipc_server else {
             return;
@@ -1364,6 +1422,27 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_ill_formed_drop_anchor_is_refused() {
+        let anchor = |output: &str, x: f64, width: f64| Action::SetMinimizeDropAnchor {
+            anchor: niri_ipc::BubbleAnchor {
+                output: output.to_owned(),
+                x,
+                y: 300.,
+                width,
+                height: 108.,
+            },
+        };
+        assert!(validate_action(&anchor("DP-1", 20., 160.)).is_ok());
+        assert!(validate_action(&anchor("DP-1", 20., 0.)).is_err());
+        assert!(validate_action(&anchor("DP-1", f64::NAN, 160.)).is_err());
+        assert!(validate_action(&anchor("", 20., 160.)).is_err());
+        assert!(validate_action(&Action::ClearMinimizeDropAnchor {
+            output: String::new()
+        })
+        .is_ok());
+    }
 
     /// `Event` has no `PartialEq` upstream; events are compared through their `Debug` form.
     #[derive(Debug)]

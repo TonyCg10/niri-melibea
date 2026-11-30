@@ -232,6 +232,13 @@ pub enum Action {
     /// Restore with an action-scoped presentation hint. Also IPC-only.
     #[knuffel(skip)]
     RestoreWindowWithTransition(u64, niri_ipc::WindowTransition),
+    /// Where a window dropped on the minimize drop zone travels to. IPC-only: the shell that
+    /// draws the bubble owns the rectangle.
+    #[knuffel(skip)]
+    SetMinimizeDropAnchor(niri_ipc::BubbleAnchor),
+    /// Forget the rectangle set for an output. IPC-only.
+    #[knuffel(skip)]
+    ClearMinimizeDropAnchor(String),
     FullscreenWindow,
     #[knuffel(skip)]
     FullscreenWindowById(u64),
@@ -538,6 +545,12 @@ impl From<niri_ipc::Action> for Action {
                 id,
                 transition: None,
             } => Self::RestoreWindow(id),
+            niri_ipc::Action::SetMinimizeDropAnchor { anchor } => {
+                Self::SetMinimizeDropAnchor(anchor)
+            }
+            niri_ipc::Action::ClearMinimizeDropAnchor { output } => {
+                Self::ClearMinimizeDropAnchor(output)
+            }
             niri_ipc::Action::FullscreenWindow { id: None } => Self::FullscreenWindow,
             niri_ipc::Action::FullscreenWindow { id: Some(id) } => Self::FullscreenWindowById(id),
             niri_ipc::Action::ToggleWindowedFullscreen { id: None } => {
@@ -1280,6 +1293,29 @@ mod tests {
             "#,
         );
         assert!(leaving.exit_on_action);
+    }
+
+    #[test]
+    fn the_drop_anchor_actions_convert_from_ipc() {
+        let anchor = niri_ipc::BubbleAnchor {
+            output: String::from("DP-1"),
+            x: 20.,
+            y: 300.,
+            width: 160.,
+            height: 108.,
+        };
+        assert_eq!(
+            Action::from(niri_ipc::Action::SetMinimizeDropAnchor {
+                anchor: anchor.clone()
+            }),
+            Action::SetMinimizeDropAnchor(anchor)
+        );
+        assert_eq!(
+            Action::from(niri_ipc::Action::ClearMinimizeDropAnchor {
+                output: String::from("DP-1")
+            }),
+            Action::ClearMinimizeDropAnchor(String::from("DP-1"))
+        );
     }
 
     #[test]

@@ -30,6 +30,8 @@ You can find the full list of events along with documentation [here](https://nir
 
 The interactive move events sent when `minimize-drop-zone` is set are described in [Minimize Drop Zone](./Configuration:-Minimize-Drop-Zone.md#ipc-events).
 
+The minimize shelf event sent when `minimize-shelf` is set is described in [Minimize Shelf](./Configuration:-Minimize-Shelf.md#ipc-event).
+
 ### Programmatic Access
 
 `niri msg --json` is a thin wrapper over writing and reading to a socket.

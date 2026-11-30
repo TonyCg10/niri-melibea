@@ -1,8 +1,9 @@
 uniform float noise;
 uniform float saturation;
 uniform vec4 bg_color;
-// Radial falloff (inner, outer) in the same pixels as geo_size; outer <= 0 means off.
+// Falloff (inner, outer) in the same pixels as geo_size; outer <= 0 means off.
 uniform vec2 falloff;
+uniform float falloff_from;
 
 // Sin-less white noise by David Hoskins (MIT License).
 // https://www.shadertoy.com/view/4djSRW
@@ -33,7 +34,7 @@ vec4 postprocess(vec4 color) {
     return color;
 }
 
-// Fades the effect out radially from the bottom-left corner of the geometry.
+// Fades the effect out from the bottom-left corner of the geometry or from its left edge.
 //
 // coords are pixels from the top-left corner (y grows down), same as what
 // niri_rounding_alpha() gets, so the bottom-left corner is at (0, size.y).
@@ -42,6 +43,7 @@ float niri_effect_mask(vec2 coords, vec2 size) {
         return 1.0;
     }
 
-    float d = distance(coords, vec2(0.0, size.y));
+    // 0: radial from the bottom-left corner. 1: along x from the left edge.
+    float d = falloff_from > 0.5 ? coords.x : distance(coords, vec2(0.0, size.y));
     return 1.0 - smoothstep(falloff.x, falloff.y, d);
 }

@@ -341,6 +341,29 @@ pub enum Action {
         #[cfg_attr(feature = "clap", arg(skip))]
         transition: Option<WindowTransition>,
     },
+    /// Set where a window dropped on the minimize drop zone travels to.
+    ///
+    /// The rectangle belongs to the shell that draws the bubble. niri keeps the last one set for
+    /// each output until it is cleared, the output goes away, or the configuration reloads.
+    #[cfg_attr(
+        feature = "clap",
+        clap(about = "Set where a window dropped on the minimize drop zone travels to")
+    )]
+    SetMinimizeDropAnchor {
+        /// Output-local rectangle the window travels to.
+        #[cfg_attr(feature = "clap", command(flatten))]
+        anchor: BubbleAnchor,
+    },
+    /// Forget the rectangle set for an output by `SetMinimizeDropAnchor`.
+    #[cfg_attr(
+        feature = "clap",
+        clap(about = "Forget where a dropped window travels to on an output")
+    )]
+    ClearMinimizeDropAnchor {
+        /// Name of the output.
+        #[cfg_attr(feature = "clap", arg(long))]
+        output: String,
+    },
     /// Toggle fullscreen on a window.
     #[cfg_attr(
         feature = "clap",
@@ -1463,17 +1486,23 @@ pub enum WindowTransition {
 /// The shell owns this rectangle because it draws the bubble. The compositor retains output
 /// topology, transforms, scale, clipping, and conversion into its own render spaces.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "clap", derive(clap::Args))]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct BubbleAnchor {
     /// Name of the output whose logical coordinate space this rectangle uses.
+    #[cfg_attr(feature = "clap", arg(long))]
     pub output: String,
     /// Output-local logical x coordinate of the rectangle origin.
+    #[cfg_attr(feature = "clap", arg(long, allow_hyphen_values = true))]
     pub x: f64,
     /// Output-local logical y coordinate of the rectangle origin.
+    #[cfg_attr(feature = "clap", arg(long, allow_hyphen_values = true))]
     pub y: f64,
     /// Logical width of the rectangle.
+    #[cfg_attr(feature = "clap", arg(long))]
     pub width: f64,
     /// Logical height of the rectangle.
+    #[cfg_attr(feature = "clap", arg(long))]
     pub height: f64,
 }
 
@@ -1925,6 +1954,17 @@ pub enum Event {
         /// Whether the move ended by minimizing the window into the drop zone.
         minimized: bool,
     },
+    /// Whether a window covers the strip along the left edge of an output changed.
+    ///
+    /// Only sent while the `minimize-shelf` config block is set. Sent for every output when an
+    /// event stream starts, then whenever the value of an output changes. An output that goes away
+    /// sends nothing.
+    MinimizeShelfChanged {
+        /// Connector name of the output.
+        output: String,
+        /// Whether a window of the active workspace overlaps the strip.
+        covered: bool,
+    },
 }
 
 impl From<Duration> for Timestamp {
@@ -2343,6 +2383,42 @@ mod tests {
     }
 
     #[test]
+    fn minimize_drop_anchor_actions_round_trip() {
+        let set = Action::SetMinimizeDropAnchor {
+            anchor: BubbleAnchor {
+                output: String::from("DP-1"),
+                x: 20.,
+                y: 300.,
+                width: 160.,
+                height: 108.,
+            },
+        };
+        let encoded = serde_json::to_string(&set).unwrap();
+        // Melibea sends this exact spelling; it must not drift.
+        assert_eq!(
+            encoded,
+            r#"{"SetMinimizeDropAnchor":{"anchor":{"output":"DP-1","x":20.0,"y":300.0,"width":160.0,"height":108.0}}}"#
+        );
+        let decoded: Action = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(serde_json::to_string(&decoded).unwrap(), encoded);
+        assert!(matches!(
+            decoded,
+            Action::SetMinimizeDropAnchor { anchor } if anchor.output == "DP-1" && anchor.width == 160.
+        ));
+
+        let clear = Action::ClearMinimizeDropAnchor {
+            output: String::from("DP-1"),
+        };
+        let encoded = serde_json::to_string(&clear).unwrap();
+        assert_eq!(encoded, r#"{"ClearMinimizeDropAnchor":{"output":"DP-1"}}"#);
+        let decoded: Action = serde_json::from_str(&encoded).unwrap();
+        assert!(matches!(
+            decoded,
+            Action::ClearMinimizeDropAnchor { output } if output == "DP-1"
+        ));
+    }
+
+    #[test]
     fn minimization_actions_round_trip_both_transitions() {
         let anchored = Action::MinimizeWindow {
             id: None,
@@ -2430,6 +2506,26 @@ mod tests {
                 minimized: true
             }
         ));
+    }
+
+    #[test]
+    fn minimize_shelf_changed_uses_the_documented_wire_form() {
+        let event = Event::MinimizeShelfChanged {
+            output: "DP-1".into(),
+            covered: true,
+        };
+        let encoded = serde_json::to_string(&event).unwrap();
+        assert_eq!(
+            encoded,
+            r#"{"MinimizeShelfChanged":{"output":"DP-1","covered":true}}"#
+        );
+        let Event::MinimizeShelfChanged { output, covered } =
+            serde_json::from_str(&encoded).unwrap()
+        else {
+            panic!("the event did not survive the round trip");
+        };
+        assert_eq!(output, "DP-1");
+        assert!(covered);
     }
 
     #[test]

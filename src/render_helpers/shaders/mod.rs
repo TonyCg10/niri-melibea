@@ -139,6 +139,7 @@ impl Shaders {
                     UniformName::new("saturation", UniformType::_1f),
                     UniformName::new("bg_color", UniformType::_4f),
                     UniformName::new("falloff", UniformType::_2f),
+                    UniformName::new("falloff_from", UniformType::_1f),
                 ],
             )
             .map_err(|err| {

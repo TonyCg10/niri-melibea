@@ -109,6 +109,16 @@ impl From<Color> for Gradient {
     }
 }
 
+/// Melibea fork: where a background effect's falloff is measured from.
+#[derive(knuffel::DecodeScalar, Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum FalloffFrom {
+    /// Radially from the bottom-left corner of the clip geometry.
+    #[default]
+    Corner,
+    /// Along x from the left edge of the clip geometry.
+    Left,
+}
+
 #[derive(knuffel::DecodeScalar, Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum GradientRelativeTo {
     #[default]
@@ -1080,6 +1090,8 @@ pub struct BackgroundEffectRule {
     pub falloff_inner: Option<FloatOrInt<0, 65535>>,
     #[knuffel(child, unwrap(argument))]
     pub falloff_outer: Option<FloatOrInt<0, 65535>>,
+    #[knuffel(child, unwrap(argument))]
+    pub falloff_from: Option<FalloffFrom>,
 }
 
 impl BackgroundEffectRule {
@@ -1129,6 +1141,8 @@ pub struct BackgroundEffect {
     /// Only active when both are set.
     pub falloff_inner: Option<f64>,
     pub falloff_outer: Option<f64>,
+    /// Where the falloff distances are measured from (`None`: the corner).
+    pub falloff_from: Option<FalloffFrom>,
 }
 
 impl BackgroundEffect {
@@ -1143,11 +1157,23 @@ impl BackgroundEffect {
     pub fn falloff(&self) -> Option<(f64, f64)> {
         Some((self.falloff_inner?, self.falloff_outer?))
     }
+
+    /// Where the falloff is measured from.
+    pub fn falloff_shape(&self) -> FalloffFrom {
+        self.falloff_from.unwrap_or_default()
+    }
 }
 
 impl MergeWith<BackgroundEffectRule> for BackgroundEffect {
     fn merge_with(&mut self, part: &BackgroundEffectRule) {
-        merge_clone_opt!((self, part), xray, blur, passes, window_shadows);
+        merge_clone_opt!(
+            (self, part),
+            xray,
+            blur,
+            passes,
+            window_shadows,
+            falloff_from
+        );
 
         if let Some(x) = part.noise {
             self.noise = Some(x.0);
@@ -1195,6 +1221,42 @@ mod tests {
         assert_eq!(e.falloff(), None);
         e.falloff_outer = Some(156.);
         assert_eq!(e.falloff(), Some((94., 156.)));
+    }
+
+    #[test]
+    fn falloff_from_defaults_to_the_corner_and_merges() {
+        let mut e = BackgroundEffect::default();
+        assert_eq!(e.falloff_shape(), FalloffFrom::Corner);
+        e.merge_with(&BackgroundEffectRule {
+            falloff_from: Some(FalloffFrom::Left),
+            ..Default::default()
+        });
+        assert_eq!(e.falloff_shape(), FalloffFrom::Left);
+        e.merge_with(&BackgroundEffectRule::default());
+        assert_eq!(e.falloff_shape(), FalloffFrom::Left);
+    }
+
+    #[test]
+    fn falloff_from_parses_both_words_and_refuses_others() {
+        fn layer(word: &str) -> Result<Option<FalloffFrom>, ()> {
+            let kdl = format!("layer-rule {{ background-effect {{ falloff-from {word}; }}; }}");
+            let config = Config::parse_mem(&kdl).map_err(|_| ())?;
+            Ok(config.layer_rules[0].background_effect.falloff_from)
+        }
+        fn window(word: &str) -> Result<Option<FalloffFrom>, ()> {
+            let kdl = format!("window-rule {{ background-effect {{ falloff-from {word}; }}; }}");
+            let config = Config::parse_mem(&kdl).map_err(|_| ())?;
+            Ok(config.window_rules[0].background_effect.falloff_from)
+        }
+
+        assert_eq!(layer("\"left\""), Ok(Some(FalloffFrom::Left)));
+        assert_eq!(layer("\"corner\""), Ok(Some(FalloffFrom::Corner)));
+        assert_eq!(window("\"left\""), Ok(Some(FalloffFrom::Left)));
+        assert_eq!(window("\"corner\""), Ok(Some(FalloffFrom::Corner)));
+        assert!(layer("\"right\"").is_err());
+        assert!(window("\"right\"").is_err());
+        assert!(layer("").is_err());
+        assert!(window("").is_err());
     }
 
     #[test]

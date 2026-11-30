@@ -85,6 +85,7 @@ pub mod monitor;
 pub mod opening_window;
 pub mod scrolling;
 pub mod shadow;
+pub mod shelf_strip;
 pub mod tab_indicator;
 pub mod tile;
 pub mod travel;
@@ -348,6 +349,8 @@ pub struct Layout<W: LayoutElement> {
     /// handling, but are excluded from rendering, focus, overview and normal
     /// window iteration.
     minimized: Vec<MinimizedTile<W>>,
+    /// The serial of the last tile held minimized.
+    minimize_serial: u64,
     /// Whether the layout should draw as active.
     ///
     /// This normally indicates that the layout has keyboard focus, but not always. E.g. when the
@@ -378,6 +381,9 @@ pub struct Layout<W: LayoutElement> {
     overview_progress: Option<OverviewProgress>,
     /// Configurable properties of the layout.
     options: Rc<Options>,
+    /// Where a window dropped in the minimize drop zone travels to, by output name, as the shell
+    /// set it. Kept until cleared, the output goes away, or the configuration reloads.
+    minimize_drop_anchors: HashMap<String, Rectangle<f64, Logical>>,
 }
 
 #[derive(Debug)]
@@ -551,6 +557,9 @@ struct MinimizedTile<W: LayoutElement> {
     workspace_id: WorkspaceId,
     /// Surviving relationships to prefer over a raw layout index.
     restore_anchor: RestoreAnchor<W::Id>,
+    /// Which minimize this is: no two holds share it, so a restore followed by a minimize is
+    /// seen as a new one even with no refresh between them.
+    serial: u64,
 }
 
 /// Where a tile leaving the visible layout returns to on restore.
@@ -882,6 +891,7 @@ impl<W: LayoutElement> Layout<W> {
         Self {
             monitor_set: MonitorSet::NoOutputs { workspaces: vec![] },
             minimized: Vec::new(),
+            minimize_serial: 0,
             is_active: true,
             last_active_workspace_id: HashMap::new(),
             interactive_move: None,
@@ -891,6 +901,7 @@ impl<W: LayoutElement> Layout<W> {
             overview_open: false,
             overview_progress: None,
             options: Rc::new(options),
+            minimize_drop_anchors: HashMap::new(),
         }
     }
 
@@ -908,6 +919,7 @@ impl<W: LayoutElement> Layout<W> {
         Self {
             monitor_set: MonitorSet::NoOutputs { workspaces },
             minimized: Vec::new(),
+            minimize_serial: 0,
             is_active: true,
             last_active_workspace_id: HashMap::new(),
             interactive_move: None,
@@ -917,6 +929,7 @@ impl<W: LayoutElement> Layout<W> {
             overview_open: false,
             overview_progress: None,
             options: opts,
+            minimize_drop_anchors: HashMap::new(),
         }
     }
 
@@ -1041,6 +1054,7 @@ impl<W: LayoutElement> Layout<W> {
                     .expect("trying to remove non-existing output");
                 let monitor = monitors.remove(idx);
 
+                self.minimize_drop_anchors.remove(monitor.output_name());
                 self.last_active_workspace_id.insert(
                     monitor.output_name().clone(),
                     monitor.workspaces[monitor.active_workspace_idx].id(),
@@ -1673,7 +1687,9 @@ impl<W: LayoutElement> Layout<W> {
         placement: RestorePlacement<W::Id>,
     ) {
         removed.tile.stop_move_animations();
+        self.minimize_serial += 1;
         self.minimized.push(MinimizedTile {
+            serial: self.minimize_serial,
             removed,
             group_leader,
             output_name: placement.output_name,
@@ -2370,6 +2386,12 @@ impl<W: LayoutElement> Layout<W> {
         };
 
         monitors.iter()
+    }
+
+    /// Per output name, whether a window covers the strip of `width` along its left edge.
+    pub fn minimize_shelf_covered(&self, width: f64) -> impl Iterator<Item = (String, bool)> + '_ {
+        self.monitors()
+            .map(move |mon| (mon.output_name().clone(), mon.minimize_shelf_covered(width)))
     }
 
     pub fn monitors_mut(&mut self) -> impl Iterator<Item = &mut Monitor<W>> + '_ {
@@ -3639,6 +3661,9 @@ impl<W: LayoutElement> Layout<W> {
                 ws.update_layout_config(config.layout.clone().map(|x| x.0));
             }
         }
+
+        // Only a configuration reload gets here. The shell sets its rectangles again.
+        self.minimize_drop_anchors.clear();
 
         self.update_options(Options::from_config(config));
     }
@@ -5283,12 +5308,43 @@ impl<W: LayoutElement> Layout<W> {
             .unwrap_or_default()
     }
 
+    /// Sets where a window dropped in the zone travels to on `anchor.output`.
+    ///
+    /// Returns `false`, storing nothing, for a rectangle that is not well formed or an output that
+    /// is not connected. Otherwise it replaces the rectangle of that output.
+    pub fn set_minimize_drop_anchor(&mut self, anchor: &niri_ipc::BubbleAnchor) -> bool {
+        if !anchor.is_well_formed()
+            || !self
+                .monitors()
+                .any(|mon| mon.output_name() == &anchor.output)
+        {
+            return false;
+        }
+        let rect = Rectangle::new(
+            Point::from((anchor.x, anchor.y)),
+            Size::from((anchor.width, anchor.height)),
+        );
+        self.minimize_drop_anchors
+            .insert(anchor.output.clone(), rect);
+        true
+    }
+
+    /// Forgets the rectangle set for `output`, if any.
+    pub fn clear_minimize_drop_anchor(&mut self, output: &str) {
+        self.minimize_drop_anchors.remove(output);
+    }
+
+    #[cfg(test)]
+    pub fn minimize_drop_anchor(&self, output: &str) -> Option<Rectangle<f64, Logical>> {
+        self.minimize_drop_anchors.get(output).copied()
+    }
+
     /// How the window of a move dropped in the zone travels while it minimizes.
     ///
-    /// Toward the zone's anchor on the output under the pointer, in the space of the workspace
-    /// under the pointer, which is where the close animation of the moved tile is drawn. An
-    /// anchor that misses the output gives [`ResolvedTransition::Generic`], as does a move that
-    /// has no zone to drop in.
+    /// Toward the rectangle the shell set for the output under the pointer, else the zone's
+    /// anchor, in the space of the workspace under the pointer, which is where the close
+    /// animation of the moved tile is drawn. An anchor that misses the output gives
+    /// [`ResolvedTransition::Generic`], as does a move that has no zone to drop in.
     pub fn interactive_move_drop_transition(&self) -> ResolvedTransition {
         let Some(zone) = &self.options.minimize_drop_zone else {
             return ResolvedTransition::Generic;
@@ -5304,7 +5360,10 @@ impl<W: LayoutElement> Layout<W> {
         };
 
         // Resolve it like a shell-supplied anchor, so the same rules decide whether it is usable.
-        let rect = drop_zone::anchor(zone, mon.view_size());
+        let rect = match self.minimize_drop_anchors.get(mon.output_name()) {
+            Some(rect) => *rect,
+            None => drop_zone::anchor(zone, mon.view_size()),
+        };
         let transition = WindowTransition::Anchored {
             anchor: niri_ipc::BubbleAnchor {
                 output: mon.output_name().clone(),
@@ -6108,6 +6167,15 @@ impl<W: LayoutElement> Layout<W> {
         self.minimized
             .iter()
             .map(|minimized| minimized.removed.tile.window())
+    }
+
+    /// Every minimized window, descendants included, with the scale its held tile last had and
+    /// the serial of its minimize.
+    pub fn minimized_windows_with_scales(&self) -> impl Iterator<Item = (&W, f64, u64)> {
+        self.minimized.iter().map(|minimized| {
+            let tile = &minimized.removed.tile;
+            (tile.window(), tile.scale(), minimized.serial)
+        })
     }
 
     /// Every minimized window, mutably: `with_windows_mut` does not reach them.

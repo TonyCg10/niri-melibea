@@ -38,6 +38,7 @@ pub mod gestures;
 pub mod input;
 pub mod layer_rule;
 pub mod layout;
+pub mod minimize_shelf;
 pub mod misc;
 pub mod output;
 pub mod recent_windows;
@@ -55,6 +56,7 @@ pub use crate::gestures::Gestures;
 pub use crate::input::{Input, ModKey, ScrollMethod, TrackLayout, WarpMouseToFocusMode, Xkb};
 pub use crate::layer_rule::LayerRule;
 pub use crate::layout::*;
+pub use crate::minimize_shelf::MinimizeShelf;
 pub use crate::misc::*;
 pub use crate::output::{Output, OutputName, Outputs, Position, Vrr};
 use crate::recent_windows::RecentWindowsPart;
@@ -90,6 +92,8 @@ pub struct Config {
     pub magnifier: Magnifier,
     /// Screen corner that minimizes a dropped window. `None`: the feature is off.
     pub minimize_drop_zone: Option<MinimizeDropZone>,
+    /// Strip along the left edge whose occupancy is reported. `None`: the feature is off.
+    pub minimize_shelf: Option<MinimizeShelf>,
     pub environment: Environment,
     pub xwayland_satellite: XwaylandSatellite,
     pub window_rules: Vec<WindowRule>,
@@ -256,6 +260,10 @@ where
                 "minimize-drop-zone" => {
                     let zone = MinimizeDropZone::decode_node(node, ctx)?;
                     config.borrow_mut().minimize_drop_zone = Some(zone);
+                }
+                "minimize-shelf" => {
+                    let shelf = MinimizeShelf::decode_node(node, ctx)?;
+                    config.borrow_mut().minimize_shelf = Some(shelf);
                 }
                 "binding-mode-indicator" => {
                     let part = BindingModeIndicatorPart::decode_node(node, ctx)?;
@@ -776,6 +784,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn minimize_shelf_block_parses() {
+        let config = Config::parse_mem("minimize-shelf { width 250; }").unwrap();
+        assert_eq!(config.minimize_shelf.unwrap().width.0, 250.);
+    }
+
+    #[test]
+    fn an_absent_minimize_shelf_block_gives_none() {
+        let config = Config::parse_mem("").unwrap();
+        assert_eq!(config.minimize_shelf, None);
+    }
+
+    #[test]
+    fn invalid_minimize_shelf_values_are_errors() {
+        for text in [
+            "minimize-shelf { width 0; }",
+            "minimize-shelf { width -1; }",
+            "minimize-shelf { width 70000; }",
+            "minimize-shelf {}",
+            "minimize-shelf { width \"wide\"; }",
+            "minimize-shelf { width 250; }\nminimize-shelf { width 100; }",
+        ] {
+            assert!(Config::parse_mem(text).is_err(), "accepted: {text}");
+        }
+    }
+
     #[track_caller]
     fn do_parse(text: &str) -> Config {
         Config::parse_mem(text)
@@ -1005,6 +1039,10 @@ mod tests {
                 anchor x=65 y=-105 width=40 height=40
             }
 
+            minimize-shelf {
+                width 250
+            }
+
             environment {
                 QT_QPA_PLATFORM "wayland"
                 DISPLAY null
@@ -1050,6 +1088,7 @@ mod tests {
                     offset 5
                     falloff-inner 94
                     falloff-outer 156
+                    falloff-from "left"
                 }
             }
 
@@ -1916,6 +1955,13 @@ mod tests {
                     },
                 },
             ),
+            minimize_shelf: Some(
+                MinimizeShelf {
+                    width: FloatOrInt(
+                        250.0,
+                    ),
+                },
+            ),
             environment: Environment(
                 [
                     EnvironmentVariable {
@@ -2123,6 +2169,7 @@ mod tests {
                         specular_bottom: None,
                         falloff_inner: None,
                         falloff_outer: None,
+                        falloff_from: None,
                     },
                     popups: PopupsRule {
                         opacity: None,
@@ -2139,6 +2186,7 @@ mod tests {
                             specular_bottom: None,
                             falloff_inner: None,
                             falloff_outer: None,
+                            falloff_from: None,
                         },
                     },
                 },
@@ -2206,6 +2254,9 @@ mod tests {
                                 156.0,
                             ),
                         ),
+                        falloff_from: Some(
+                            Left,
+                        ),
                     },
                     popups: PopupsRule {
                         opacity: None,
@@ -2222,6 +2273,7 @@ mod tests {
                             specular_bottom: None,
                             falloff_inner: None,
                             falloff_outer: None,
+                            falloff_from: None,
                         },
                     },
                 },

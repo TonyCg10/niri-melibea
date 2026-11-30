@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use niri_config::CornerRadius;
+use niri_config::{CornerRadius, FalloffFrom};
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::utils::{Logical, Point, Rectangle, Scale};
 use smithay::wayland::compositor::{with_states, SurfaceData};
@@ -45,9 +45,11 @@ pub struct Options {
     pub hide_window_shadows: bool,
     /// Melibea fork: edge light opacities `(top, bottom)`.
     pub specular: Option<(f32, f32)>,
-    /// Radial falloff (inner, outer) in logical pixels from the bottom-left corner of the clip
-    /// geometry. `None` means no falloff.
+    /// Falloff (inner, outer) in logical pixels from the bottom-left corner or the left edge of
+    /// the clip geometry. `None` means no falloff.
     pub falloff: Option<(f64, f64)>,
+    /// Whether the falloff is measured from the corner or the left edge.
+    pub falloff_from: FalloffFrom,
 }
 
 impl Options {
@@ -59,18 +61,45 @@ impl Options {
     }
 }
 
-/// Converts the falloff radii to the `falloff` shader uniform.
+/// The `falloff` and `falloff_from` shader uniforms.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FalloffUniform {
+    pub radii: [f32; 2],
+    /// `0.` for the corner, `1.` for the left edge.
+    pub from: f32,
+}
+
+impl FalloffUniform {
+    /// Scales the radii (not the shape) by `zoom`.
+    pub fn scaled(self, zoom: f32) -> Self {
+        Self {
+            radii: self.radii.map(|x| x * zoom),
+            from: self.from,
+        }
+    }
+}
+
+/// Converts the falloff radii and shape to the `falloff` and `falloff_from` shader uniforms.
 ///
-/// Off is `[0, 0]`. An outer radius of 0 or less is off too. The inner radius is clamped to
-/// just below the outer one so that `smoothstep()` never divides by zero or sees inverted edges.
+/// Off is `[0, 0]` and `0.`. An outer radius of 0 or less is off too. The inner radius is clamped
+/// to just below the outer one so that `smoothstep()` never divides by zero or sees inverted edges.
 /// The margin is relative, so it survives the `f32` conversion and a later scaling of both radii.
-pub(super) fn falloff_uniform(falloff: Option<(f64, f64)>) -> [f32; 2] {
+pub(super) fn falloff_uniform(falloff: Option<(f64, f64)>, from: FalloffFrom) -> FalloffUniform {
     match falloff {
         Some((inner, outer)) if outer > 0. => {
             let outer = outer as f32;
-            [(inner as f32).min(outer * 0.9999).max(0.), outer]
+            FalloffUniform {
+                radii: [(inner as f32).min(outer * 0.9999).max(0.), outer],
+                from: match from {
+                    FalloffFrom::Corner => 0.,
+                    FalloffFrom::Left => 1.,
+                },
+            }
         }
-        _ => [0., 0.],
+        _ => FalloffUniform {
+            radii: [0., 0.],
+            from: 0.,
+        },
     }
 }
 
@@ -158,6 +187,7 @@ impl BackgroundEffect {
             hide_window_shadows: effect.window_shadows == Some(false),
             specular: effect.specular(),
             falloff: effect.falloff(),
+            falloff_from: effect.falloff_shape(),
         };
 
         // If we have some background effect but xray wasn't explicitly set, default it to true
@@ -220,7 +250,7 @@ impl BackgroundEffect {
         };
         let saturation = self.options.saturation.unwrap_or(saturation) as f32;
 
-        let falloff = falloff_uniform(self.options.falloff);
+        let falloff = falloff_uniform(self.options.falloff, self.options.falloff_from);
 
         if self.options.xray {
             let Some(xray) = ctx.xray else {
@@ -380,12 +410,33 @@ mod tests {
 
     #[test]
     fn falloff_uniform_values() {
-        assert_eq!(falloff_uniform(None), [0., 0.]);
-        assert_eq!(falloff_uniform(Some((94., 156.))), [94., 156.]);
-        let [inner, outer] = falloff_uniform(Some((200., 156.)));
+        use FalloffFrom::{Corner, Left};
+
+        let u = |radii, from| FalloffUniform { radii, from };
+        assert_eq!(falloff_uniform(None, Left), u([0., 0.], 0.));
+        assert_eq!(
+            falloff_uniform(Some((150., 250.)), Left),
+            u([150., 250.], 1.)
+        );
+        assert_eq!(
+            falloff_uniform(Some((94., 156.)), Corner),
+            u([94., 156.], 0.)
+        );
+        let [inner, outer] = falloff_uniform(Some((200., 156.)), Corner).radii;
         assert!(inner < outer && outer == 156.);
-        assert_eq!(falloff_uniform(Some((10., 0.))), [0., 0.]);
-        let [inner, outer] = falloff_uniform(Some((65535., 65535.)));
+        assert_eq!(falloff_uniform(Some((10., 0.)), Corner).radii, [0., 0.]);
+        let [inner, outer] = falloff_uniform(Some((65535., 65535.)), Corner).radii;
         assert!(inner < outer && outer == 65535.);
+    }
+
+    #[test]
+    fn scaling_a_falloff_keeps_its_shape() {
+        assert_eq!(
+            falloff_uniform(Some((150., 250.)), FalloffFrom::Left).scaled(0.5),
+            FalloffUniform {
+                radii: [75., 125.],
+                from: 1.
+            }
+        );
     }
 }

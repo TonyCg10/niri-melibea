@@ -18,7 +18,8 @@ use super::workspace::{
     WorkspaceRenderElement,
 };
 use super::{
-    compute_overview_zoom, ActivateWindow, HitType, LayoutElement, Options, RestoreAnchor,
+    compute_overview_zoom, shelf_strip, ActivateWindow, HitType, LayoutElement, Options,
+    RestoreAnchor,
 };
 use crate::animation::{Animation, Clock};
 use crate::input::swipe_tracker::SwipeTracker;
@@ -2082,6 +2083,14 @@ impl<W: LayoutElement> Monitor<W> {
 
     pub fn working_area(&self) -> Rectangle<f64, Logical> {
         self.working_area
+    }
+
+    /// Whether a window of the active workspace covers the strip of `width` along the left edge.
+    pub fn minimize_shelf_covered(&self, width: f64) -> bool {
+        let strip = shelf_strip::strip(width, self.view_size, self.working_area);
+        self.active_workspace_ref()
+            .settled_tile_rects()
+            .any(|tile| shelf_strip::covers(strip, tile))
     }
 
     pub fn layout_config(&self) -> Option<&niri_config::LayoutPart> {

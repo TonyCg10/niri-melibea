@@ -45,6 +45,9 @@ struct CaptureSession {
     served: bool,
     /// Whether the window committed since the last served frame.
     dirty: bool,
+    /// The minimize whose picture this session had: the one it gets of that minimize. `None`
+    /// when its last frame was of the visible window.
+    minimized_served: Option<u64>,
 }
 
 impl WindowCapture {
@@ -67,8 +70,17 @@ impl WindowCapture {
     }
 }
 
-/// The one rule for what may be captured. For an allowed window, returns it with the size and scale
-/// of its picture.
+/// A window that may be captured, with the size and scale of its picture.
+struct Capturable<'a> {
+    mapped: &'a Mapped,
+    size: Size<i32, Physical>,
+    scale: Scale<f64>,
+    /// The serial of its minimize when the window is held minimized, where a session gets one
+    /// picture of it.
+    minimized: Option<u64>,
+}
+
+/// The one rule for what may be captured.
 ///
 /// It takes the two parts of niri it reads, so that its callers can change the sessions while they
 /// hold the window.
@@ -76,24 +88,41 @@ fn capturable_window<'a>(
     lock_state: &LockState,
     layout: &'a Layout<Mapped>,
     id: MappedId,
-) -> Option<(&'a Mapped, Size<i32, Physical>, Scale<f64>)> {
+) -> Option<Capturable<'a>> {
     // A lock still waiting for its surfaces already refuses.
     if !matches!(lock_state, LockState::Unlocked) {
         return None;
     }
 
-    // Closed and minimized windows are not among the layout's windows.
-    let (monitor, mapped) = layout.windows().find(|(_, mapped)| mapped.id() == id)?;
+    // A minimized window is not among the layout's windows: it keeps the scale its tile last had,
+    // with or without an output. A closed window is in neither place.
+    let (mapped, scale, minimized) = match layout.windows().find(|(_, mapped)| mapped.id() == id) {
+        Some((monitor, mapped)) => {
+            let scale = monitor.map(|monitor| monitor.output().current_scale().fractional_scale());
+            (mapped, scale, None)
+        }
+        None => {
+            let (mapped, scale, serial) = layout
+                .minimized_windows_with_scales()
+                .find(|(mapped, ..)| mapped.id() == id)?;
+            (mapped, Some(scale), Some(serial))
+        }
+    };
 
     // Either value blocks, also "screencast", which wlr-screencopy ignores.
     if mapped.rules().block_out_from.is_some() {
         return None;
     }
 
-    // Without any output there is no monitor.
-    let scale = Scale::from(monitor?.output().current_scale().fractional_scale());
+    // Without any output a visible window has no monitor.
+    let scale = Scale::from(scale?);
     let size: Size<i32, Physical> = mapped.size().to_f64().to_physical_precise_round(scale);
-    (size.w > 0 && size.h > 0).then_some((mapped, size, scale))
+    (size.w > 0 && size.h > 0).then_some(Capturable {
+        mapped,
+        size,
+        scale,
+        minimized,
+    })
 }
 
 impl CaptureSession {
@@ -113,9 +142,10 @@ fn constraints(size: Size<i32, Physical>) -> BufferConstraints {
 }
 
 impl State {
-    /// Stops every session whose window may no longer be captured, and sends new constraints to a
-    /// waiting session whose window changed size without a commit, without waiting for its client
-    /// to ask again.
+    /// Stops every session whose window may no longer be captured. A waiting frame is served at
+    /// once when its window was minimized, and gets new constraints when its window changed size
+    /// without a commit, without waiting for its client to ask again. A session whose window is
+    /// seen restored may have a picture of the next minimize.
     pub fn refresh_window_capture(&mut self) {
         let niri = &mut self.niri;
         if niri.window_capture.sessions.is_empty() {
@@ -127,15 +157,22 @@ impl State {
             capturable_window(&niri.lock_state, &niri.layout, entry.window).is_some()
         });
 
-        // A size or scale change without a commit: serving sends the new constraints and fails the
-        // waiting frame. Serving only removes the entry it serves, so go from the end.
+        // A minimized window commits nothing its client waits for: its waiting frame is its one
+        // picture. A size or scale change without a commit: serving sends the new constraints and
+        // fails the waiting frame. Serving only removes the entry it serves, so go from the end.
         for index in (0..niri.window_capture.sessions.len()).rev() {
-            let niri = &self.niri;
-            let entry = &niri.window_capture.sessions[index];
-            let stale = entry.pending.is_some()
-                && capturable_window(&niri.lock_state, &niri.layout, entry.window)
-                    .is_some_and(|(_, size, _)| entry.is_stale(size));
-            if stale {
+            let niri = &mut self.niri;
+            let entry = &mut niri.window_capture.sessions[index];
+            let Some(capturable) = capturable_window(&niri.lock_state, &niri.layout, entry.window)
+            else {
+                continue;
+            };
+            if capturable.minimized.is_none() {
+                entry.minimized_served = None;
+            }
+            let serve = entry.pending.is_some()
+                && (capturable.minimized.is_some() || entry.is_stale(capturable.size));
+            if serve {
                 self.serve_window_capture(index);
             }
         }
@@ -169,7 +206,12 @@ impl State {
     fn serve_window_capture(&mut self, index: usize) {
         let niri = &mut self.niri;
         let window = niri.window_capture.sessions[index].window;
-        let Some((mapped, size, scale)) = capturable_window(&niri.lock_state, &niri.layout, window)
+        let Some(Capturable {
+            mapped,
+            size,
+            scale,
+            minimized,
+        }) = capturable_window(&niri.lock_state, &niri.layout, window)
         else {
             // Dropping the session fails its pending frame with `stopped`.
             niri.window_capture.sessions.remove(index);
@@ -202,6 +244,7 @@ impl State {
 
                 entry.served = true;
                 entry.dirty = false;
+                entry.minimized_served = minimized;
 
                 debug!(
                     "window capture frame for window {}: {}x{} in {} us",
@@ -240,8 +283,8 @@ impl ImageCopyCaptureHandler for State {
         let &CaptureWindow(window) = source.user_data().get()?;
         // The rule must not judge by window rules still waiting for the next refresh.
         self.niri.refresh_window_rules();
-        let (_, size, _) = capturable_window(&self.niri.lock_state, &self.niri.layout, window)?;
-        Some(constraints(size))
+        let capturable = capturable_window(&self.niri.lock_state, &self.niri.layout, window)?;
+        Some(constraints(capturable.size))
     }
 
     fn new_session(&mut self, session: Session) {
@@ -256,6 +299,7 @@ impl ImageCopyCaptureHandler for State {
             window,
             served: false,
             dirty: false,
+            minimized_served: None,
         });
     }
 
@@ -271,7 +315,10 @@ impl ImageCopyCaptureHandler for State {
         };
 
         let window = sessions[index].window;
-        let Some((_, size, _)) = capturable_window(&niri.lock_state, &niri.layout, window) else {
+        let Some(Capturable {
+            size, minimized, ..
+        }) = capturable_window(&niri.lock_state, &niri.layout, window)
+        else {
             // Drop the session while the frame is alive, so the frame ends `stopped`, not
             // `unknown`.
             sessions.remove(index);
@@ -284,6 +331,21 @@ impl ImageCopyCaptureHandler for State {
             frame.fail(FailureReason::Unknown);
             return;
         }
+
+        if minimized.is_some() {
+            if entry.minimized_served == minimized {
+                // The session had its one picture of this minimize. Same order as above.
+                sessions.remove(index);
+                frame.fail(FailureReason::Stopped);
+                return;
+            }
+
+            // A minimized window commits nothing its client waits for.
+            entry.pending = Some(frame);
+            self.serve_window_capture(index);
+            return;
+        }
+        entry.minimized_served = None;
 
         // A size or scale change since the constraints is news to the client even without a
         // commit.

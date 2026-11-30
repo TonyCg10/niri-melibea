@@ -857,6 +857,7 @@ impl State {
         self.refresh_window_capture();
         self.refresh_ipc_outputs();
         self.ipc_refresh_layout();
+        self.ipc_refresh_minimize_shelf();
         self.ipc_refresh_interactive_move();
         self.ipc_refresh_keyboard_layout_index();
 

@@ -137,3 +137,49 @@ impl TryFrom<CompletionShell> for Shell {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Action {
+        let cli = Cli::try_parse_from(["niri", "msg", "action"].iter().chain(args)).unwrap();
+        let Some(Sub::Msg {
+            msg: Msg::Action { action },
+            ..
+        }) = cli.subcommand
+        else {
+            panic!("not an action");
+        };
+        action
+    }
+
+    #[test]
+    fn the_drop_anchor_actions_parse_from_the_command_line() {
+        let Action::SetMinimizeDropAnchor { anchor } = parse(&[
+            "set-minimize-drop-anchor",
+            "--output",
+            "DP-1",
+            "--x",
+            "-20",
+            "--y",
+            "300",
+            "--width",
+            "160",
+            "--height",
+            "108",
+        ]) else {
+            panic!("not a set");
+        };
+        assert_eq!(anchor.output, "DP-1");
+        assert_eq!((anchor.x, anchor.y), (-20., 300.));
+        assert_eq!((anchor.width, anchor.height), (160., 108.));
+
+        let Action::ClearMinimizeDropAnchor { output } =
+            parse(&["clear-minimize-drop-anchor", "--output", "DP-1"])
+        else {
+            panic!("not a clear");
+        };
+        assert_eq!(output, "DP-1");
+    }
+}
