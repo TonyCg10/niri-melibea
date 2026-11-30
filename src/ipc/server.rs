@@ -204,12 +204,14 @@ impl IpcServer {
     }
 
     /// Whether an IPC client would currently see a window covering the strip of `output`.
+    #[cfg(test)]
     pub fn shelf_record(&self, output: &str) -> Option<bool> {
         let state = self.event_stream_state.borrow();
         state.minimize_shelf.covered.get(output).copied()
     }
 
     /// The initial burst a new event stream client would receive.
+    #[cfg(test)]
     pub fn replicated_for_test(&self) -> Vec<Event> {
         self.event_stream_state.borrow().replicate()
     }

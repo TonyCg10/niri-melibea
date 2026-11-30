@@ -81,8 +81,8 @@ impl FalloffUniform {
 
 /// Converts the falloff radii and shape to the `falloff` and `falloff_from` shader uniforms.
 ///
-/// Off is `[0, 0]` and `0.`. An outer radius of 0 or less is off too. The inner radius is clamped to
-/// just below the outer one so that `smoothstep()` never divides by zero or sees inverted edges.
+/// Off is `[0, 0]` and `0.`. An outer radius of 0 or less is off too. The inner radius is clamped
+/// to just below the outer one so that `smoothstep()` never divides by zero or sees inverted edges.
 /// The margin is relative, so it survives the `f32` conversion and a later scaling of both radii.
 pub(super) fn falloff_uniform(falloff: Option<(f64, f64)>, from: FalloffFrom) -> FalloffUniform {
     match falloff {

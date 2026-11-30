@@ -254,8 +254,8 @@ impl Xray {
                 blur,
                 noise,
                 saturation,
-                // Clip geometry here is in zoomed backdrop coordinates, like the corner radius. The radii
-                // scale with it; the shape does not.
+                // Clip geometry here is in zoomed backdrop coordinates, like the corner radius. The
+                // radii scale with it; the shape does not.
                 falloff: falloff.scaled(zoom as f32),
                 bg_color: self.backdrop_color,
                 program: program.clone(),

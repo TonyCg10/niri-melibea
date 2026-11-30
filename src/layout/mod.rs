@@ -5334,8 +5334,8 @@ impl<W: LayoutElement> Layout<W> {
     ///
     /// Toward the rectangle the shell set for the output under the pointer, else the zone's
     /// anchor, in the space of the workspace under the pointer, which is where the close
-    /// animation of the moved tile is drawn. An anchor that misses the output gives [`ResolvedTransition::Generic`], as does a move that
-    /// has no zone to drop in.
+    /// animation of the moved tile is drawn. An anchor that misses the output gives
+    /// [`ResolvedTransition::Generic`], as does a move that has no zone to drop in.
     pub fn interactive_move_drop_transition(&self) -> ResolvedTransition {
         let Some(zone) = &self.options.minimize_drop_zone else {
             return ResolvedTransition::Generic;
