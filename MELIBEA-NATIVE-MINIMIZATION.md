@@ -239,7 +239,7 @@ The test clients were Kitty terminals, a GTK 4 text dialog, one Xwayland client
   spike shell the nest runs has no corner surface. Its shader path is the one
   `falloff-from "corner"` keeps; the unit's unit tests cover it.
 - `set-minimize-drop-anchor` for an output name that does not exist returns
-  success (whether it stores the rectangle was not checked).
+  success and stores nothing (a headless test covers the second half).
 - A touch move that survives an anchor action, the anchor actions under a
   session lock, and a suspended window that is then minimized were not run in
   a nest.
