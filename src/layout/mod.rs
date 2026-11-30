@@ -6110,6 +6110,14 @@ impl<W: LayoutElement> Layout<W> {
             .map(|minimized| minimized.removed.tile.window())
     }
 
+    /// Every minimized window, descendants included, with the scale its held tile last had.
+    pub fn minimized_windows_with_scales(&self) -> impl Iterator<Item = (&W, f64)> {
+        self.minimized.iter().map(|minimized| {
+            let tile = &minimized.removed.tile;
+            (tile.window(), tile.scale())
+        })
+    }
+
     /// Every minimized window, mutably: `with_windows_mut` does not reach them.
     pub fn minimized_windows_mut(&mut self) -> impl Iterator<Item = &mut W> {
         self.minimized

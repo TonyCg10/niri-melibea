@@ -583,7 +583,7 @@ fn a_blocked_window_gets_a_stopped_session() {
 }
 
 #[test]
-fn a_minimized_window_gets_a_stopped_session() {
+fn a_minimized_window_gets_a_session() {
     let (mut f, client) = set_up();
     let (_, id) = map_window(&mut f, client, None);
     let capture = Capture::new(&mut f, client);
@@ -599,7 +599,9 @@ fn a_minimized_window_gets_a_stopped_session() {
 
     let handle = capture.handle(id);
     assert!(!toplevel(&handle, |t| t.closed));
-    assert_refused(&capture.session(&mut f, id));
+    let probe = capture.session(&mut f, id);
+    assert_accepted(&probe);
+    assert_eq!(probe.lock().unwrap().size, Some((100, 100)));
 }
 
 #[test]
@@ -826,7 +828,7 @@ fn a_suspended_window_gives_its_last_frame() {
 }
 
 #[test]
-fn minimizing_stops_the_session() {
+fn a_pending_frame_is_served_at_the_minimize() {
     let mut p = set_up_pending(Config::default());
 
     p.f.niri_state()
@@ -837,7 +839,10 @@ fn minimizing_stops_the_session() {
         .unwrap();
     p.f.double_roundtrip(p.client);
 
-    assert_stopped(&mut p);
+    assert!(!p.session_probe.lock().unwrap().stopped);
+    assert_ready(&p.frame_probe);
+    assert_eq!(first_pixel(&p.buffer), RED_BYTES);
+    assert_eq!(p.f.niri().window_capture.session_count(), 1);
 }
 
 #[test]
@@ -1130,6 +1135,260 @@ fn a_restored_parent_is_judged_by_the_reloaded_rules() {
     assert_refused(&session_probe);
     assert!(!frame_probe.lock().unwrap().ready);
     assert_untouched(&buffer);
+}
+
+fn restore(f: &mut Fixture, client: ClientId, id: u64) {
+    let action = Action::RestoreWindow {
+        id,
+        transition: None,
+    };
+    act(f, client, action);
+}
+
+fn red_buffer(f: &mut Fixture, capture: &Capture) -> ShmBuffer {
+    capture.shm_buffer(f, 100, 100, 400, 0, wl_shm::Format::Argb8888)
+}
+
+/// Asks for a frame into a fresh buffer and checks that it came out red, without a commit.
+fn assert_red_frame(f: &mut Fixture, capture: &Capture, session: &ExtImageCopyCaptureSessionV1) {
+    let buffer = red_buffer(f, capture);
+    let (_frame, probe) = capture.frame(f, session, &buffer);
+    assert_ready(&probe);
+    assert_eq!(first_pixel(&buffer), RED_BYTES);
+}
+
+/// Asks for a frame into a fresh buffer and checks that it ended the session without a pixel.
+fn assert_stopped_frame(
+    f: &mut Fixture,
+    capture: &Capture,
+    session: &ExtImageCopyCaptureSessionV1,
+    session_probe: &Mutex<Probe>,
+) {
+    let buffer = red_buffer(f, capture);
+    let (_frame, probe) = capture.frame(f, session, &buffer);
+    assert_failed(&probe, FailureReason::Stopped);
+    assert!(session_probe.lock().unwrap().stopped);
+    assert_untouched(&buffer);
+    assert_eq!(f.niri().window_capture.session_count(), 0);
+}
+
+#[test]
+fn a_minimized_window_is_captured_once() {
+    let (mut f, client) = set_up_rendering();
+    let (_, id) = map_red_window(&mut f, client, "plain");
+    let capture = Capture::new(&mut f, client);
+    minimize(&mut f, client, id);
+
+    let (session, session_probe) = capture.open(&mut f, id);
+    assert_accepted(&session_probe);
+
+    assert_red_frame(&mut f, &capture, &session);
+    assert_stopped_frame(&mut f, &capture, &session, &session_probe);
+}
+
+#[test]
+fn a_session_served_while_visible_gets_one_more_picture_minimized() {
+    let (mut f, client, _, id, capture, session, session_probe) =
+        set_up_red_with(Config::default());
+    assert_red_frame(&mut f, &capture, &session);
+
+    minimize(&mut f, client, id);
+
+    assert_red_frame(&mut f, &capture, &session);
+    assert_stopped_frame(&mut f, &capture, &session, &session_probe);
+}
+
+#[test]
+fn a_restored_window_returns_to_the_normal_pacing() {
+    let (mut f, client, surface, id, capture, session) = set_up_red();
+    minimize(&mut f, client, id);
+    assert_red_frame(&mut f, &capture, &session);
+
+    restore(&mut f, client, id);
+
+    let buffer = red_buffer(&mut f, &capture);
+    let (_frame, probe) = capture.frame(&mut f, &session, &buffer);
+    f.double_roundtrip(client);
+    assert_waiting(&probe);
+
+    attach_colour(&mut f, client, &surface, GREEN);
+    f.client(client).window(&surface).commit();
+    f.double_roundtrip(client);
+
+    assert_ready(&probe);
+    assert_eq!(first_pixel(&buffer), GREEN_BYTES);
+}
+
+#[test]
+fn a_second_minimize_gives_a_second_picture() {
+    let (mut f, client, _, id, capture, session) = set_up_red();
+    minimize(&mut f, client, id);
+    assert_red_frame(&mut f, &capture, &session);
+
+    restore(&mut f, client, id);
+    minimize(&mut f, client, id);
+
+    assert_red_frame(&mut f, &capture, &session);
+}
+
+#[test]
+fn a_wrong_buffer_for_a_minimized_window_can_be_retried() {
+    let (mut f, client) = set_up_rendering();
+    let (_, id) = map_red_window(&mut f, client, "plain");
+    let capture = Capture::new(&mut f, client);
+    minimize(&mut f, client, id);
+    let (session, session_probe) = capture.open(&mut f, id);
+    assert_accepted(&session_probe);
+
+    let wrong = capture.shm_buffer(&mut f, 99, 100, 396, 0, wl_shm::Format::Argb8888);
+    let (_frame, probe) = capture.frame(&mut f, &session, &wrong);
+    assert_failed(&probe, FailureReason::BufferConstraints);
+    assert_untouched(&wrong);
+
+    assert_red_frame(&mut f, &capture, &session);
+    assert!(!session_probe.lock().unwrap().stopped);
+}
+
+#[test]
+fn a_blocked_window_stays_refused_when_minimized() {
+    let config = Config::parse_mem(
+        r#"
+        window-rule {
+            match title="secret"
+            block-out-from "screencast"
+        }
+        window-rule {
+            match title="vault"
+            block-out-from "screen-capture"
+        }
+        "#,
+    )
+    .unwrap();
+    let (mut f, client) = set_up_with(config);
+    let (_, secret) = map_window(&mut f, client, Some("secret"));
+    let (_, vault) = map_window(&mut f, client, Some("vault"));
+    let (_, plain) = map_window(&mut f, client, None);
+    let capture = Capture::new(&mut f, client);
+
+    for id in [secret, vault, plain] {
+        minimize(&mut f, client, id);
+    }
+
+    assert_refused(&capture.session(&mut f, secret));
+    assert_refused(&capture.session(&mut f, vault));
+    assert_accepted(&capture.session(&mut f, plain));
+}
+
+#[test]
+fn a_title_that_becomes_blocked_while_minimized_stops_and_refuses() {
+    let mut f = Fixture::with_config(secret_rule());
+    f.niri_state().backend.headless().add_renderer().unwrap();
+    f.add_output(1, (1920, 1080));
+    let client = f.add_client();
+    let (surface, id) = map_red_window(&mut f, client, "plain");
+    let capture = Capture::new(&mut f, client);
+    minimize(&mut f, client, id);
+    let (session, session_probe) = capture.open(&mut f, id);
+    assert_accepted(&session_probe);
+    assert_red_frame(&mut f, &capture, &session);
+
+    let window = f.client(client).window(&surface);
+    window.set_title("secret");
+    window.commit();
+    f.double_roundtrip(client);
+
+    assert!(session_probe.lock().unwrap().stopped);
+    assert_eq!(f.niri().window_capture.session_count(), 0);
+
+    let buffer = red_buffer(&mut f, &capture);
+    let (session, session_probe) = capture.open(&mut f, id);
+    let (_frame, frame_probe) = capture.frame(&mut f, &session, &buffer);
+    assert_refused(&session_probe);
+    assert!(!frame_probe.lock().unwrap().ready);
+    assert_untouched(&buffer);
+}
+
+#[test]
+fn a_locked_session_refuses_a_minimized_window() {
+    let (mut f, client) = set_up();
+    let (_, id) = map_window(&mut f, client, None);
+    let capture = Capture::new(&mut f, client);
+    minimize(&mut f, client, id);
+    let probe = capture.session(&mut f, id);
+    assert_accepted(&probe);
+
+    capture.lock_session(&mut f);
+
+    assert!(probe.lock().unwrap().stopped);
+    assert_refused(&capture.session(&mut f, id));
+}
+
+#[test]
+fn a_minimized_window_that_closes_is_refused() {
+    let (mut f, client) = set_up_rendering();
+    let (surface, id) = map_red_window(&mut f, client, "plain");
+    let capture = Capture::new(&mut f, client);
+    minimize(&mut f, client, id);
+    let (session, session_probe) = capture.open(&mut f, id);
+    assert_accepted(&session_probe);
+    assert_red_frame(&mut f, &capture, &session);
+
+    let window = f.client(client).window(&surface);
+    window.attach_null();
+    window.commit();
+    f.double_roundtrip(client);
+
+    assert!(session_probe.lock().unwrap().stopped);
+    let handle = capture.handle(id);
+    assert!(toplevel(&handle, |t| t.closed));
+    assert_eq!(f.niri().window_capture.session_count(), 0);
+    assert_refused(&capture.session(&mut f, id));
+}
+
+#[test]
+fn a_minimized_window_is_captured_without_any_output() {
+    let (mut f, client) = set_up_rendering();
+    let (_, id) = map_red_window(&mut f, client, "plain");
+    let capture = Capture::new(&mut f, client);
+    minimize(&mut f, client, id);
+
+    let output = f.niri_output(1);
+    f.niri().remove_output(&output);
+    f.double_roundtrip(client);
+
+    let (session, session_probe) = capture.open(&mut f, id);
+    assert_accepted(&session_probe);
+    assert_eq!(session_probe.lock().unwrap().size, Some((100, 100)));
+    assert_red_frame(&mut f, &capture, &session);
+}
+
+#[test]
+fn a_minimized_window_keeps_the_scale_it_left_with() {
+    let (mut f, client, _, id, capture, _, _) = set_up_red_with(scale_2());
+    minimize(&mut f, client, id);
+
+    let (session, session_probe) = capture.open(&mut f, id);
+
+    assert_accepted(&session_probe);
+    assert_eq!(session_probe.lock().unwrap().size, Some((200, 200)));
+    assert_served_at_scale_2(&mut f, &capture, &session);
+}
+
+#[test]
+fn a_minimized_child_is_captured_with_its_parent() {
+    let (mut f, client) = set_up_rendering();
+    let (parent_surface, parent) = map_red_window(&mut f, client, "plain");
+    let (_, child) = map_window_with_parent(&mut f, client, None, Some(&parent_surface));
+    let capture = Capture::new(&mut f, client);
+
+    // Minimizes the parent and its child.
+    minimize(&mut f, client, parent);
+
+    let (session, session_probe) = capture.open(&mut f, child);
+    assert_accepted(&session_probe);
+    let buffer = red_buffer(&mut f, &capture);
+    let (_frame, probe) = capture.frame(&mut f, &session, &buffer);
+    assert_ready(&probe);
 }
 
 fn scale_2() -> Config {

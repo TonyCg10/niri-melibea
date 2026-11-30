@@ -37,9 +37,15 @@ Do not install this build as the main compositor yet. Test it nested first.
 - Minimizing a family stops fixed screencasts targeting every member and clears
   dynamic casts through niri's existing target-stop path. Minimized windows are
   absent from both window-cast lookup iterators.
-- A minimized window cannot be captured through `ext-image-copy-capture`:
-  minimizing stops its open capture sessions, and a session opened for it
-  afterwards is stopped at once.
+- A minimized window gives one picture per `ext-image-copy-capture` session.
+  The first frame request of a session is served at once. A frame pending
+  when the window is minimized is served at once. A later request while the
+  window stays minimized ends the session with `stopped`. Restoring returns
+  the session to its normal pacing, and a second minimize gives a new picture.
+  A request refused for its buffer is not the session's one picture. The lock
+  and `block-out-from` refuse as for a visible window, and a closed window
+  stays refused. The picture has the scale the tile last had, also when its
+  output is gone.
 - Targeted minimize, restore, and close requests return a semantic
   `WindowActionResult` instead of the request-only `Handled` acknowledgement.
   Minimize and restore report `Applied`, `AlreadyInRequestedState`,
