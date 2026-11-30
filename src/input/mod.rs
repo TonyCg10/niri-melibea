@@ -917,9 +917,14 @@ impl State {
             .filter(|_| {
                 // The mode actions own the mode themselves; exiting underneath them would
                 // undo an `enter-binding-mode` the moment it ran.
+                //
+                // The anchor actions are the shell's bookkeeping, not an answer to the mode.
                 !matches!(
                     action,
-                    Action::EnterBindingMode(_) | Action::ExitBindingMode
+                    Action::EnterBindingMode(_)
+                        | Action::ExitBindingMode
+                        | Action::SetMinimizeDropAnchor(_)
+                        | Action::ClearMinimizeDropAnchor(_)
                 )
             })
             .and_then(|name| {
@@ -941,8 +946,15 @@ impl State {
             return;
         }
 
-        if let Some(touch) = self.niri.seat.get_touch() {
-            touch.cancel(self);
+        // The anchor actions are bookkeeping and must not end a touch move in progress.
+        let is_bookkeeping = matches!(
+            action,
+            Action::SetMinimizeDropAnchor(_) | Action::ClearMinimizeDropAnchor(_)
+        );
+        if !is_bookkeeping {
+            if let Some(touch) = self.niri.seat.get_touch() {
+                touch.cancel(self);
+            }
         }
 
         match action {
@@ -1151,6 +1163,12 @@ impl State {
             }
             Action::MinimizeWindowWithTransition(id, transition) => {
                 self.act_minimize(id, Some(&transition));
+            }
+            Action::SetMinimizeDropAnchor(anchor) => {
+                self.niri.layout.set_minimize_drop_anchor(&anchor);
+            }
+            Action::ClearMinimizeDropAnchor(output) => {
+                self.niri.layout.clear_minimize_drop_anchor(&output);
             }
             Action::RestoreWindow(id) => self.act_restore(id, None),
             Action::RestoreWindowWithTransition(id, transition) => {

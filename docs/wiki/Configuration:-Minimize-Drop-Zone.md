@@ -74,7 +74,26 @@ The window blurs toward the anchor: sharp at the window end, fully blurred at th
 The travel has no config of its own. `animations { off }` and an off `window-close` or `window-open` switch it off.
 A minimize or restore without an anchor, and the ordinary close and open animations, are unchanged.
 
-niri does not remember the zone's anchor. A restore travels only when the client sends an anchor.
+A restore travels only when the client sends an anchor.
+
+### Where a drop travels
+
+By default a drop travels to the `anchor` of the block.
+A shell that draws its own bubble can say where instead, per output, with two actions:
+
+```
+niri msg action set-minimize-drop-anchor --output DP-1 --x 20 --y 300 --width 160 --height 108
+niri msg action clear-minimize-drop-anchor --output DP-1
+```
+
+Over the [IPC socket](./IPC.md) they are `{"SetMinimizeDropAnchor":{"anchor":{"output":"DP-1","x":20.0,"y":300.0,"width":160.0,"height":108.0}}}` and `{"ClearMinimizeDropAnchor":{"output":"DP-1"}}`.
+The rectangle is in logical pixels, relative to the output's top-left corner.
+
+- A drop on an output travels to the last rectangle set for that output, else to `anchor`.
+- niri forgets the rectangle when the output goes away and when the configuration reloads. It does not forget it when a move ends: clear it yourself.
+- An unusable rectangle (empty output name, a non-finite number, a width or height of 0 or less) gets an error reply and changes nothing. A rectangle for an output that is not connected is not stored, and the reply is still `Handled`.
+- A rectangle that lies outside its output gives the ordinary minimize, with no travel.
+- Neither action cancels a touch or ends a move in progress, and neither leaves a binding mode with `exit-on-action`.
 
 ## IPC events
 

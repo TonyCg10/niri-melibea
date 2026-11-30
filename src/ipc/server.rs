@@ -808,6 +808,14 @@ fn validate_action(action: &Action) -> Result<(), String> {
         }
     }
 
+    if let Action::SetMinimizeDropAnchor { anchor } = action {
+        if !anchor.is_well_formed() {
+            return Err(String::from(
+                "anchor needs an output name and a finite rectangle with positive width and height",
+            ));
+        }
+    }
+
     if let Action::LoadConfigFile { path: Some(path) } = action {
         let p = Path::new(path);
         if !p.is_file() {
@@ -1412,6 +1420,27 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_ill_formed_drop_anchor_is_refused() {
+        let anchor = |output: &str, x: f64, width: f64| Action::SetMinimizeDropAnchor {
+            anchor: niri_ipc::BubbleAnchor {
+                output: output.to_owned(),
+                x,
+                y: 300.,
+                width,
+                height: 108.,
+            },
+        };
+        assert!(validate_action(&anchor("DP-1", 20., 160.)).is_ok());
+        assert!(validate_action(&anchor("DP-1", 20., 0.)).is_err());
+        assert!(validate_action(&anchor("DP-1", f64::NAN, 160.)).is_err());
+        assert!(validate_action(&anchor("", 20., 160.)).is_err());
+        assert!(validate_action(&Action::ClearMinimizeDropAnchor {
+            output: String::new()
+        })
+        .is_ok());
+    }
 
     /// `Event` has no `PartialEq` upstream; events are compared through their `Debug` form.
     #[derive(Debug)]

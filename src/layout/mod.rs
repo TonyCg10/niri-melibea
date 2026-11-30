@@ -379,6 +379,9 @@ pub struct Layout<W: LayoutElement> {
     overview_progress: Option<OverviewProgress>,
     /// Configurable properties of the layout.
     options: Rc<Options>,
+    /// Where a window dropped in the minimize drop zone travels to, by output name, as the shell
+    /// set it. Kept until cleared, the output goes away, or the configuration reloads.
+    minimize_drop_anchors: HashMap<String, Rectangle<f64, Logical>>,
 }
 
 #[derive(Debug)]
@@ -892,6 +895,7 @@ impl<W: LayoutElement> Layout<W> {
             overview_open: false,
             overview_progress: None,
             options: Rc::new(options),
+            minimize_drop_anchors: HashMap::new(),
         }
     }
 
@@ -918,6 +922,7 @@ impl<W: LayoutElement> Layout<W> {
             overview_open: false,
             overview_progress: None,
             options: opts,
+            minimize_drop_anchors: HashMap::new(),
         }
     }
 
@@ -1042,6 +1047,7 @@ impl<W: LayoutElement> Layout<W> {
                     .expect("trying to remove non-existing output");
                 let monitor = monitors.remove(idx);
 
+                self.minimize_drop_anchors.remove(monitor.output_name());
                 self.last_active_workspace_id.insert(
                     monitor.output_name().clone(),
                     monitor.workspaces[monitor.active_workspace_idx].id(),
@@ -3647,6 +3653,9 @@ impl<W: LayoutElement> Layout<W> {
             }
         }
 
+        // Only a configuration reload gets here. The shell sets its rectangles again.
+        self.minimize_drop_anchors.clear();
+
         self.update_options(Options::from_config(config));
     }
 
@@ -5290,11 +5299,42 @@ impl<W: LayoutElement> Layout<W> {
             .unwrap_or_default()
     }
 
+    /// Sets where a window dropped in the zone travels to on `anchor.output`.
+    ///
+    /// Returns `false`, storing nothing, for a rectangle that is not well formed or an output that
+    /// is not connected. Otherwise it replaces the rectangle of that output.
+    pub fn set_minimize_drop_anchor(&mut self, anchor: &niri_ipc::BubbleAnchor) -> bool {
+        if !anchor.is_well_formed()
+            || !self
+                .monitors()
+                .any(|mon| mon.output_name() == &anchor.output)
+        {
+            return false;
+        }
+        let rect = Rectangle::new(
+            Point::from((anchor.x, anchor.y)),
+            Size::from((anchor.width, anchor.height)),
+        );
+        self.minimize_drop_anchors
+            .insert(anchor.output.clone(), rect);
+        true
+    }
+
+    /// Forgets the rectangle set for `output`, if any.
+    pub fn clear_minimize_drop_anchor(&mut self, output: &str) {
+        self.minimize_drop_anchors.remove(output);
+    }
+
+    #[cfg(test)]
+    pub fn minimize_drop_anchor(&self, output: &str) -> Option<Rectangle<f64, Logical>> {
+        self.minimize_drop_anchors.get(output).copied()
+    }
+
     /// How the window of a move dropped in the zone travels while it minimizes.
     ///
-    /// Toward the zone's anchor on the output under the pointer, in the space of the workspace
-    /// under the pointer, which is where the close animation of the moved tile is drawn. An
-    /// anchor that misses the output gives [`ResolvedTransition::Generic`], as does a move that
+    /// Toward the rectangle the shell set for the output under the pointer, else the zone's
+    /// anchor, in the space of the workspace under the pointer, which is where the close
+    /// animation of the moved tile is drawn. An anchor that misses the output gives [`ResolvedTransition::Generic`], as does a move that
     /// has no zone to drop in.
     pub fn interactive_move_drop_transition(&self) -> ResolvedTransition {
         let Some(zone) = &self.options.minimize_drop_zone else {
@@ -5311,7 +5351,10 @@ impl<W: LayoutElement> Layout<W> {
         };
 
         // Resolve it like a shell-supplied anchor, so the same rules decide whether it is usable.
-        let rect = drop_zone::anchor(zone, mon.view_size());
+        let rect = match self.minimize_drop_anchors.get(mon.output_name()) {
+            Some(rect) => *rect,
+            None => drop_zone::anchor(zone, mon.view_size()),
+        };
         let transition = WindowTransition::Anchored {
             anchor: niri_ipc::BubbleAnchor {
                 output: mon.output_name().clone(),
