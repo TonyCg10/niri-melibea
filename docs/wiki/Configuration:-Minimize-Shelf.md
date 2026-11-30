@@ -22,7 +22,7 @@ A width larger than the output covers the whole output.
 
 The strip starts at the left edge of the output.
 It runs from the top of the working area, below any exclusive layer surface such as a bar, down to the bottom of the output.
-An exclusive layer surface on the left edge does not move the strip: windows start beside it, so a strip narrower than it is never covered.
+An exclusive layer surface on the left edge does not move the strip: the strip still starts at the output's edge, under that surface.
 
 ## What counts
 
@@ -30,7 +30,7 @@ A window covers the strip when its tile overlaps the strip in an area above zero
 Touching edges do not count.
 
 - Tiled, floating and fullscreen windows of the active workspace count.
-- Positions are the settled ones: where the tiles rest once the view stops scrolling. An animated scroll reports its end from the start, and a workspace switch reports the new workspace at once. A touchpad or touch scroll has no end yet, so the value follows the fingers.
+- Positions are the settled ones: where the tiles rest once the view stops scrolling. An animated scroll reports its end from the start, and a workspace switch reports the new workspace at once. A scroll that follows the pointer or the fingers (a touchpad or touch gesture, a drag of the view) has no end yet, so the value follows it.
 - A floating window counts whether or not floating windows are shown.
 - The window you are moving does not count once it follows the pointer.
 - The overview does not change the value.
