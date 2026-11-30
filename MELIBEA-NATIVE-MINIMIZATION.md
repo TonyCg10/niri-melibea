@@ -180,6 +180,36 @@ authoritative removal at revision 5 and final client exit. The daemon, client,
 socket, test compositor, and temporary configuration were then removed without
 touching the real session.
 
+On 2026-11-30, the release build of the minimized-shelf unit (U06, commit
+`08485259`) ran in four disposable winit nests, one at a time, each started
+through the Celestina nest runner's host-wide lock and a scrubbed environment.
+The test clients were Kitty terminals, a GTK 4 text dialog, one Xwayland client
+(`glxgears` through xwayland-satellite) and a small GTK 4 window.
+
+- Capture of minimized windows. Four capturable clients, each with a session
+  that kept asking for frames, got their last picture and then `stopped` after
+  the minimize; none timed out. Fresh sessions opened right after the minimize
+  and 10 s later were each served one picture of every window, and the picture
+  of the ticking terminal still showed the tick it had at the minimize. A
+  window blocked from screencast was refused both visible and minimized. After a
+  restore a new capture worked. No panic and no `WARN` from a niri target
+  except the two missing system-bus watchers (`login1`, `locale1`) that the
+  scrubbed environment causes.
+- Band. With `falloff-from "left"`, inner 150 and outer 250 on the band's layer
+  rule and `xray false`, the compositor blur over a dark terminal is full up to
+  150 logical px from the left edge and gone from 250 px. The horizontal
+  gradient profile of the screenshot equals the one of the earlier spike
+  (`q3-text-f2`) value for value. `falloff-from "right"` is refused by
+  `niri validate`.
+- Occupancy. The event stream opened after the nest start gave
+  `MinimizeShelfChanged` with `covered: false` for the single output; a
+  maximized terminal at the left edge gave `true`, its minimize `false`, its
+  restore `true`.
+- Anchor. `set-minimize-drop-anchor` with `--width 0` printed the compositor's
+  error and exited non-zero (one `WARN` from `niri::ipc::server` logs the
+  refusal). A valid rectangle was accepted, and a real pointer drag of a GTK
+  window onto the drop zone left it minimized.
+
 ## Known gaps
 
 - Normal `Windows` IPC reports minimize and restore as close and open. Native
@@ -198,6 +228,23 @@ touching the real session.
 - Output removal and fullscreen are layout-tested but still need optional live
   multi-output/fullscreen confirmation. The one-output winit nest cannot
   visually exercise output removal.
+- The nest checks of the minimized-shelf unit did not show the window travelling
+  to the rectangle set by `set-minimize-drop-anchor`: the screenshot tool needed
+  about 0.75 s per picture and the travel was over by the first one. The
+  headless tests cover the target; a screen recording would show the path.
+- With `xray true` on the band's rule the band shows blurred wallpaper in place
+  of the blurred window text, so at rest the two `xray` values do not look
+  alike over a window. The `left` falloff profile is the same in both.
+- The corner rule (`celestina-corner`, radial 94 to 156) was not drawn: the
+  spike shell the nest runs has no corner surface. Its shader path is the one
+  `falloff-from "corner"` keeps; the unit's unit tests cover it.
+- `set-minimize-drop-anchor` for an output name that does not exist returns
+  success (whether it stores the rectangle was not checked).
+- A touch move that survives an anchor action, the anchor actions under a
+  session lock, and a suspended window that is then minimized were not run in
+  a nest.
+- The overview screenshots show the band over a flat dark backdrop, so they do
+  not tell the blur apart from no blur.
 
 ## Validation
 
