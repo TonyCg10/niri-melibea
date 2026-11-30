@@ -18,12 +18,12 @@
 
 use anyhow::Context as _;
 use smithay::backend::renderer::element::utils::RescaleRenderElement;
+use smithay::backend::renderer::element::RenderElement;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::utils::{Logical, Point, Scale, Size};
 
 use crate::animation::{Animation, Clock};
 use crate::render_helpers::offscreen::{OffscreenBuffer, OffscreenRenderElement};
-use smithay::backend::renderer::element::RenderElement;
 
 /// The scaled picture, ready to be pushed as the output's only element.
 pub type MagnifiedRenderElement = RescaleRenderElement<OffscreenRenderElement>;

@@ -30,12 +30,11 @@ use crate::render_helpers::renderer::NiriRenderer;
 use crate::render_helpers::rescale::SeamlessRescaleRenderElement;
 use crate::render_helpers::resize::ResizeRenderElement;
 use crate::render_helpers::shadow::ShadowRenderElement;
-use crate::render_helpers::shadow_cutout;
 use crate::render_helpers::snapshot::RenderSnapshot;
 use crate::render_helpers::solid_color::{SolidColorBuffer, SolidColorRenderElement};
 use crate::render_helpers::suspended::{SuspendedRenderElement, SuspendedSnapshot};
 use crate::render_helpers::xray::{Xray, XrayPos};
-use crate::render_helpers::{RenderCtx, RenderTarget};
+use crate::render_helpers::{shadow_cutout, RenderCtx, RenderTarget};
 use crate::utils::transaction::Transaction;
 use crate::utils::{
     baba_is_float_offset, round_logical_in_physical, round_logical_in_physical_max1,
