@@ -7,7 +7,7 @@
 //! 4. Read the fields of the state as needed.
 
 use std::collections::hash_map::Entry;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::{Cast, Event, KeyboardLayouts, MinimizedWindow, Window, Workspace};
 
@@ -55,6 +55,9 @@ pub struct EventStreamState {
 
     /// State of screencasts.
     pub casts: CastsState,
+
+    /// State of the minimize shelf, per output.
+    pub minimize_shelf: MinimizeShelfState,
 }
 
 /// The workspaces state communicated over the event stream.
@@ -106,6 +109,13 @@ pub struct ConfigState {
     pub failed: bool,
 }
 
+/// The minimize shelf state communicated over the event stream.
+#[derive(Debug, Default)]
+pub struct MinimizeShelfState {
+    /// Map from an output name to whether a window covers the strip along its left edge.
+    pub covered: BTreeMap<String, bool>,
+}
+
 /// The casts state communicated over the event stream.
 #[derive(Debug, Default)]
 pub struct CastsState {
@@ -124,6 +134,7 @@ impl EventStreamStatePart for EventStreamState {
         events.extend(self.binding_mode.replicate());
         events.extend(self.config.replicate());
         events.extend(self.casts.replicate());
+        events.extend(self.minimize_shelf.replicate());
         events
     }
 
@@ -136,7 +147,30 @@ impl EventStreamStatePart for EventStreamState {
         let event = self.binding_mode.apply(event)?;
         let event = self.config.apply(event)?;
         let event = self.casts.apply(event)?;
+        let event = self.minimize_shelf.apply(event)?;
         Some(event)
+    }
+}
+
+impl EventStreamStatePart for MinimizeShelfState {
+    fn replicate(&self) -> Vec<Event> {
+        self.covered
+            .iter()
+            .map(|(output, covered)| Event::MinimizeShelfChanged {
+                output: output.clone(),
+                covered: *covered,
+            })
+            .collect()
+    }
+
+    fn apply(&mut self, event: Event) -> Option<Event> {
+        match event {
+            Event::MinimizeShelfChanged { output, covered } => {
+                self.covered.insert(output, covered);
+            }
+            event => return Some(event),
+        }
+        None
     }
 }
 
@@ -417,6 +451,36 @@ mod tests {
             panic!("expected one minimized-window snapshot");
         };
         assert_eq!(replicated, &state.windows);
+    }
+
+    #[test]
+    fn the_shelf_state_keeps_one_value_per_output_and_replicates_by_name() {
+        let mut state = super::EventStreamState::default();
+        assert!(!state
+            .replicate()
+            .iter()
+            .any(|event| matches!(event, Event::MinimizeShelfChanged { .. })));
+
+        for (output, covered) in [("DP-2", true), ("DP-1", false), ("DP-2", false)] {
+            let event = Event::MinimizeShelfChanged {
+                output: output.into(),
+                covered,
+            };
+            assert!(state.apply(event).is_none());
+        }
+
+        let shelf: Vec<_> = state
+            .replicate()
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::MinimizeShelfChanged { output, covered } => Some((output, covered)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            shelf,
+            [("DP-1".to_owned(), false), ("DP-2".to_owned(), false)]
+        );
     }
 
     #[test]

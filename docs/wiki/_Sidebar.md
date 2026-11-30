@@ -36,6 +36,7 @@
 * [Gestures](./Configuration:-Gestures.md)
 * [Recent Windows](./Configuration:-Recent-Windows.md)
 * [Minimize Drop Zone](./Configuration:-Minimize-Drop-Zone.md)
+* [Minimize Shelf](./Configuration:-Minimize-Shelf.md)
 * [Debug Options](./Configuration:-Debug-Options.md)
 * [Include](./Configuration:-Include.md)
 

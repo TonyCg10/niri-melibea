@@ -38,14 +38,14 @@ fn config_with_zone() -> Config {
     }
 }
 
-fn fixture(config: Config, output_size: (u16, u16)) -> Fixture {
+pub(super) fn fixture(config: Config, output_size: (u16, u16)) -> Fixture {
     let mut f = Fixture::with_config(config);
     f.add_output(1, output_size);
     f
 }
 
 /// Maps a window for `id` and returns its surface.
-fn map_window(f: &mut Fixture, id: ClientId) -> WlSurface {
+pub(super) fn map_window(f: &mut Fixture, id: ClientId) -> WlSurface {
     let window = f.client(id).create_window();
     let surface = window.surface.clone();
     window.commit();
@@ -60,7 +60,7 @@ fn map_window(f: &mut Fixture, id: ClientId) -> WlSurface {
 }
 
 /// The niri window and IPC id of the `nth` visible window, in id order.
-fn visible_window(f: &mut Fixture, nth: usize) -> (Window, u64) {
+pub(super) fn visible_window(f: &mut Fixture, nth: usize) -> (Window, u64) {
     let mut windows = f
         .niri()
         .layout
@@ -77,7 +77,7 @@ fn ipc_minimized(f: &mut Fixture, id: u64) -> Option<niri_ipc::MinimizedWindow> 
 }
 
 /// Starts a move grab for `window` at `from` and drags the pointer to `to` (global logical).
-fn drag(f: &mut Fixture, window: &Window, from: (f64, f64), to: (f64, f64)) {
+pub(super) fn drag(f: &mut Fixture, window: &Window, from: (f64, f64), to: (f64, f64)) {
     let state = f.niri_state();
     let pointer = state.niri.seat.get_pointer().unwrap();
 
@@ -102,7 +102,7 @@ fn drag(f: &mut Fixture, window: &Window, from: (f64, f64), to: (f64, f64)) {
 }
 
 /// Releases the button that started the grab.
-fn release(f: &mut Fixture) {
+pub(super) fn release(f: &mut Fixture) {
     let state = f.niri_state();
     let pointer = state.niri.seat.get_pointer().unwrap();
     pointer.button(
@@ -343,7 +343,7 @@ fn an_anchor_outside_the_output_falls_back_to_the_generic_transition_and_still_m
 
 /// `Event` has no `PartialEq` upstream; events are compared through their `Debug` form.
 #[derive(Debug)]
-struct Evs(Vec<niri_ipc::Event>);
+pub(super) struct Evs(pub(super) Vec<niri_ipc::Event>);
 
 impl PartialEq for Evs {
     fn eq(&self, other: &Self) -> bool {

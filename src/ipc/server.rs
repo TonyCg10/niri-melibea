@@ -203,6 +203,17 @@ impl IpcServer {
         self.move_snapshot.borrow().clone()
     }
 
+    /// Whether an IPC client would currently see a window covering the strip of `output`.
+    pub fn shelf_record(&self, output: &str) -> Option<bool> {
+        let state = self.event_stream_state.borrow();
+        state.minimize_shelf.covered.get(output).copied()
+    }
+
+    /// The initial burst a new event stream client would receive.
+    pub fn replicated_for_test(&self) -> Vec<Event> {
+        self.event_stream_state.borrow().replicate()
+    }
+
     /// The minimized-window record an IPC client would currently see.
     pub fn minimized_record(&self, id: u64) -> Option<niri_ipc::MinimizedWindow> {
         let state = self.event_stream_state.borrow();
@@ -1183,6 +1194,43 @@ impl State {
         drop(prev);
 
         for event in events {
+            server.send_event(event);
+        }
+    }
+
+    /// Reports, per output, whether a window covers the minimize shelf. Does nothing without the
+    /// `minimize-shelf` config block, and empties what was kept when the block goes away.
+    pub fn ipc_refresh_minimize_shelf(&mut self) {
+        let Some(server) = &self.niri.ipc_server else {
+            return;
+        };
+
+        let mut state = server.event_stream_state.borrow_mut();
+        let state = &mut state.minimize_shelf;
+
+        let Some(shelf) = self.niri.config.borrow().minimize_shelf else {
+            state.covered.clear();
+            return;
+        };
+
+        let now: Vec<_> = self
+            .niri
+            .layout
+            .minimize_shelf_covered(shelf.width.0)
+            .collect();
+
+        // Outputs that went away are forgotten without an event.
+        state
+            .covered
+            .retain(|name, _| now.iter().any(|(output, _)| output == name));
+
+        for (output, covered) in now {
+            if state.covered.get(&output) == Some(&covered) {
+                continue;
+            }
+
+            let event = Event::MinimizeShelfChanged { output, covered };
+            state.apply(event.clone());
             server.send_event(event);
         }
     }

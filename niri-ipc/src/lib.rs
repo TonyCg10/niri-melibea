@@ -1925,6 +1925,17 @@ pub enum Event {
         /// Whether the move ended by minimizing the window into the drop zone.
         minimized: bool,
     },
+    /// Whether a window covers the strip along the left edge of an output changed.
+    ///
+    /// Only sent while the `minimize-shelf` config block is set. Sent for every output when an
+    /// event stream starts, then whenever the value of an output changes. An output that goes away
+    /// sends nothing.
+    MinimizeShelfChanged {
+        /// Connector name of the output.
+        output: String,
+        /// Whether a window of the active workspace overlaps the strip.
+        covered: bool,
+    },
 }
 
 impl From<Duration> for Timestamp {
@@ -2430,6 +2441,26 @@ mod tests {
                 minimized: true
             }
         ));
+    }
+
+    #[test]
+    fn minimize_shelf_changed_uses_the_documented_wire_form() {
+        let event = Event::MinimizeShelfChanged {
+            output: "DP-1".into(),
+            covered: true,
+        };
+        let encoded = serde_json::to_string(&event).unwrap();
+        assert_eq!(
+            encoded,
+            r#"{"MinimizeShelfChanged":{"output":"DP-1","covered":true}}"#
+        );
+        let Event::MinimizeShelfChanged { output, covered } =
+            serde_json::from_str(&encoded).unwrap()
+        else {
+            panic!("the event did not survive the round trip");
+        };
+        assert_eq!(output, "DP-1");
+        assert!(covered);
     }
 
     #[test]

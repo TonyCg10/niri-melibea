@@ -1772,6 +1772,16 @@ impl<W: LayoutElement> Workspace<W> {
         self.windows_mut().find(|win| win.is_wl_surface(wl_surface))
     }
 
+    /// Where every tile of the workspace will rest once the animations stop, floating ones
+    /// included whether or not they are drawn.
+    pub fn settled_tile_rects(&self) -> impl Iterator<Item = Rectangle<f64, Logical>> + '_ {
+        let floating = self
+            .floating
+            .tiles_with_offsets()
+            .map(|(tile, pos)| Rectangle::new(pos, tile.tile_size()));
+        floating.chain(self.scrolling.settled_tile_rects())
+    }
+
     pub fn tiles_with_render_positions(
         &self,
     ) -> impl Iterator<Item = (&Tile<W>, Point<f64, Logical>, bool)> {

@@ -2411,6 +2411,22 @@ impl<W: LayoutElement> ScrollingSpace<W> {
         zip(columns, offsets)
     }
 
+    /// Where every tile will rest once the view stops moving, in workspace view coordinates.
+    ///
+    /// Uses the target view position and ignores render offsets and rounding, so that animations
+    /// in progress do not show.
+    pub fn settled_tile_rects(&self) -> impl Iterator<Item = Rectangle<f64, Logical>> + '_ {
+        let view_off = Point::from((-self.target_view_pos(), 0.));
+        zip(&self.columns, self.column_xs(self.data.iter().copied())).flat_map(
+            move |(col, col_x)| {
+                let col_off = Point::from((col_x, 0.));
+                col.tiles().map(move |(tile, tile_off)| {
+                    Rectangle::new(view_off + col_off + tile_off, tile.tile_size())
+                })
+            },
+        )
+    }
+
     pub fn tiles_with_render_positions(
         &self,
     ) -> impl Iterator<Item = (&Tile<W>, Point<f64, Logical>, bool)> {

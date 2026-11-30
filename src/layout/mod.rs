@@ -85,6 +85,7 @@ pub mod monitor;
 pub mod opening_window;
 pub mod scrolling;
 pub mod shadow;
+pub mod shelf_strip;
 pub mod tab_indicator;
 pub mod tile;
 pub mod travel;
@@ -2370,6 +2371,12 @@ impl<W: LayoutElement> Layout<W> {
         };
 
         monitors.iter()
+    }
+
+    /// Per output name, whether a window covers the strip of `width` along its left edge.
+    pub fn minimize_shelf_covered(&self, width: f64) -> impl Iterator<Item = (String, bool)> + '_ {
+        self.monitors()
+            .map(move |mon| (mon.output_name().clone(), mon.minimize_shelf_covered(width)))
     }
 
     pub fn monitors_mut(&mut self) -> impl Iterator<Item = &mut Monitor<W>> + '_ {

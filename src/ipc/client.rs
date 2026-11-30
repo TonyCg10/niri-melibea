@@ -550,6 +550,9 @@ pub fn handle_msg(mut msg: Msg, json: bool) -> anyhow::Result<()> {
                             "Window {window}: interactive move ended (minimized: {minimized})"
                         );
                     }
+                    Event::MinimizeShelfChanged { output, covered } => {
+                        println!("Minimize shelf on {output}: covered {covered}");
+                    }
                     Event::OverviewOpenedOrClosed { is_open: opened } => {
                         println!("Overview toggled: {opened}");
                     }
