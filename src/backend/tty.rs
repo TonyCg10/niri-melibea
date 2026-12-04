@@ -780,6 +780,7 @@ impl Tty {
                 niri.notify_activity();
                 niri.monitors_active = true;
                 self.set_monitors_active(true);
+                niri.veil_wake();
                 niri.queue_redraw_all();
             }
         }
@@ -1880,8 +1881,10 @@ impl Tty {
             }
         };
 
-        // Mark the last frame as submitted.
-        match surface.compositor.frame_submitted() {
+        // Mark the last frame as submitted. Its flip completing is the veil's ready signal.
+        let flipped = surface.compositor.frame_submitted();
+        let flipped_ok = flipped.is_ok();
+        match flipped {
             Ok(Some((mut feedback, target_presentation_time))) => {
                 let refresh = match refresh_interval {
                     Some(refresh) => {
@@ -1939,6 +1942,10 @@ impl Tty {
             niri.queue_redraw(&output);
         } else {
             niri.send_frame_callbacks(&output);
+        }
+
+        if flipped_ok {
+            niri.veil_output_ready(&output);
         }
     }
 

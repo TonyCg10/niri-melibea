@@ -2267,10 +2267,21 @@ impl State {
 
     #[cfg(feature = "dbus")]
     pub fn on_login1_msg(&mut self, msg: Login1ToNiri) {
-        let Login1ToNiri::LidClosedChanged(is_closed) = msg;
-
-        trace!("login1 lid {}", if is_closed { "closed" } else { "opened" });
-        self.set_lid_closed(is_closed);
+        match msg {
+            Login1ToNiri::LidClosedChanged(is_closed) => {
+                trace!("login1 lid {}", if is_closed { "closed" } else { "opened" });
+                self.set_lid_closed(is_closed);
+            }
+            Login1ToNiri::PrepareForSleep(true) => {
+                debug!("login1 prepares for sleep");
+                // The shell's inhibitor holds the sleep for its own fade; niri takes none.
+                self.niri.veil_sleep();
+            }
+            Login1ToNiri::PrepareForSleep(false) => {
+                debug!("login1 resumed from sleep");
+                self.niri.veil_wake();
+            }
+        }
     }
 
     #[cfg(feature = "dbus")]
@@ -3133,6 +3144,7 @@ impl Niri {
         self.monitors_active = true;
         backend.set_monitors_active(true);
 
+        self.veil_wake();
         self.queue_redraw_all();
     }
 
@@ -6518,6 +6530,12 @@ impl Niri {
         self.veil_changed();
     }
 
+    /// logind's `PrepareForSleep(true)`: fade out, unless a fade or black is already there.
+    pub fn veil_sleep(&mut self) {
+        self.veil.sleep(self.clock.now_unadjusted());
+        self.veil_changed();
+    }
+
     /// A wake (resume, session activation, monitors on): hold black until every output flips.
     pub fn veil_wake(&mut self) {
         if !self.veil.config().enabled {
@@ -6552,10 +6570,11 @@ impl Niri {
     fn advance_veil(&mut self) {
         let outputs = self.veil_outputs();
         let before = mem::discriminant(self.veil.phase());
-        if self.veil.advance(self.clock.now_unadjusted(), &outputs) {
-            self.queue_redraw_all();
-        }
+        // While a fade runs, the outputs keep redrawing through `unfinished_animations_remain`;
+        // only a new phase needs a frame queued here.
+        self.veil.advance(self.clock.now_unadjusted(), &outputs);
         if before != mem::discriminant(self.veil.phase()) {
+            self.queue_redraw_all();
             self.schedule_veil_timer();
         }
     }

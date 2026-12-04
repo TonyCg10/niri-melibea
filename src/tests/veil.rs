@@ -10,9 +10,10 @@ use niri_config::Config;
 use niri_ipc::{Action, Request};
 
 use super::*;
-use crate::niri::{Niri, OutputRenderElements};
+use crate::niri::{Niri, OutputRenderElements, RedrawState};
 use crate::render_helpers::{RenderCtx, RenderTarget};
 use crate::ui::veil::VeilPhase;
+use crate::utils::get_monotonic_time;
 
 fn ms(ms: u64) -> Duration {
     Duration::from_millis(ms)
@@ -192,4 +193,173 @@ fn ipc_parses_veil_actions() {
     }
     // VeilOut, then VeilIn half-way through: fading back in.
     assert!(matches!(f.niri().veil.phase(), VeilPhase::FadingIn { .. }));
+}
+
+// Wake and readiness.
+
+fn ready_names(f: &mut Fixture) -> Vec<String> {
+    match f.niri().veil.phase() {
+        VeilPhase::Waiting { ready, .. } => {
+            let mut names: Vec<_> = ready.iter().cloned().collect();
+            names.sort();
+            names
+        }
+        other => panic!("not waiting: {other:?}"),
+    }
+}
+
+/// Blacks the veil out and lets it settle on black.
+fn black(f: &mut Fixture) {
+    let now = get_monotonic_time();
+    set_time(f.niri(), now);
+    f.niri().veil_out();
+    advance_to(f, now + ms(350));
+    assert!(matches!(f.niri().veil.phase(), VeilPhase::Black { .. }));
+}
+
+/// After a wake: no output is ready until it has rendered a frame; once all have and the margin
+/// has passed, the veil fades in.
+fn assert_waits_for_every_output(f: &mut Fixture) {
+    assert!(ready_names(f).is_empty(), "ready before any frame");
+    serve(f);
+    assert_eq!(ready_names(f), ["headless-1", "headless-2"]);
+    advance_to(f, get_monotonic_time() + ms(100));
+    assert!(matches!(f.niri().veil.phase(), VeilPhase::Waiting { .. }));
+    advance_to(f, get_monotonic_time() + ms(400));
+    assert!(matches!(f.niri().veil.phase(), VeilPhase::FadingIn { .. }));
+}
+
+#[cfg(feature = "dbus")]
+#[test]
+fn prepare_for_sleep_true_fades_out() {
+    use crate::dbus::freedesktop_login1::Login1ToNiri;
+
+    let (mut f, base) = fixture();
+    set_time(f.niri(), base);
+    f.niri_state()
+        .on_login1_msg(Login1ToNiri::PrepareForSleep(true));
+    assert!(matches!(f.niri().veil.phase(), VeilPhase::FadingOut { .. }));
+
+    // A second one (or the shell's VeilOut before it) does not restart the fade.
+    set_time(f.niri(), base + ms(200));
+    f.niri_state()
+        .on_login1_msg(Login1ToNiri::PrepareForSleep(true));
+    assert!(matches!(f.niri().veil.phase(), VeilPhase::FadingOut { start } if *start == base));
+}
+
+#[cfg(feature = "dbus")]
+#[test]
+fn resume_waits_for_flips() {
+    use crate::dbus::freedesktop_login1::Login1ToNiri;
+
+    let (mut f, _) = fixture();
+    black(&mut f);
+    set_time(f.niri(), get_monotonic_time());
+    f.niri_state()
+        .on_login1_msg(Login1ToNiri::PrepareForSleep(false));
+    assert!(matches!(
+        f.niri().veil.phase(),
+        VeilPhase::Waiting { startup: false, .. }
+    ));
+    assert_waits_for_every_output(&mut f);
+}
+
+#[test]
+fn idle_power_on_waits_for_every_output() {
+    let (mut f, _) = fixture();
+    serve(&mut f);
+    {
+        let state = f.niri_state();
+        state.niri.deactivate_monitors(&mut state.backend);
+    }
+    assert_eq!(f.niri().veil.phase(), &VeilPhase::Clear);
+    set_time(f.niri(), get_monotonic_time());
+    {
+        let state = f.niri_state();
+        state.niri.activate_monitors(&mut state.backend);
+    }
+    assert_waits_for_every_output(&mut f);
+}
+
+#[test]
+fn redraw_all_on_wake() {
+    let (mut f, _) = fixture();
+    black(&mut f);
+    serve(&mut f);
+    for n in [1, 2] {
+        let output = f.niri_output(n);
+        assert!(matches!(
+            f.niri().output_state[&output].redraw_state,
+            RedrawState::Idle
+        ));
+    }
+
+    set_time(f.niri(), get_monotonic_time());
+    f.niri().veil_wake();
+    for n in [1, 2] {
+        let output = f.niri_output(n);
+        assert!(
+            matches!(
+                f.niri().output_state[&output].redraw_state,
+                RedrawState::Queued
+            ),
+            "output {n} has no frame queued"
+        );
+    }
+}
+
+#[test]
+fn unplugged_output_is_not_waited_for() {
+    let (mut f, _) = fixture();
+    black(&mut f);
+    let now = get_monotonic_time();
+    set_time(f.niri(), now);
+    f.niri().veil_wake();
+    let first = f.niri_output(1);
+    f.niri().veil_output_ready(&first);
+
+    advance_to(&mut f, now + ms(1000));
+    assert!(matches!(f.niri().veil.phase(), VeilPhase::Waiting { .. }));
+
+    let second = f.niri_output(2);
+    f.niri().remove_output(&second);
+    advance_to(&mut f, now + ms(1100));
+    assert!(matches!(f.niri().veil.phase(), VeilPhase::FadingIn { .. }));
+}
+
+#[test]
+fn input_passes_while_waiting() {
+    let (mut f, _) = fixture();
+    let client = f.add_client();
+    let window = f.client(client).create_window();
+    let surface = window.surface.clone();
+    window.commit();
+    f.roundtrip(client);
+    let window = f.client(client).window(&surface);
+    window.attach_new_buffer();
+    window.set_size(100, 100);
+    window.ack_last_and_commit();
+    f.double_roundtrip(client);
+
+    let server_surface = f
+        .niri()
+        .layout
+        .windows()
+        .next()
+        .unwrap()
+        .1
+        .toplevel()
+        .wl_surface()
+        .clone();
+    f.niri_state().update_keyboard_focus();
+    assert_eq!(f.niri().keyboard_focus.surface(), Some(&server_surface));
+
+    black(&mut f);
+    set_time(f.niri(), get_monotonic_time());
+    f.niri().veil_wake();
+    assert!(matches!(f.niri().veil.phase(), VeilPhase::Waiting { .. }));
+
+    // The veil holds no input: the key that woke the screen still goes to the focused window.
+    f.niri_state().update_keyboard_focus();
+    assert_eq!(f.niri().keyboard_focus.surface(), Some(&server_surface));
 }

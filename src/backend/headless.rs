@@ -147,6 +147,9 @@ impl Headless {
 
         output_state.frame_callback_sequence = output_state.frame_callback_sequence.wrapping_add(1);
 
+        // A headless frame counts as the veil's flip.
+        niri.veil_output_ready(output);
+
         // FIXME: request redraw on unfinished animations remain
 
         RenderResult::Submitted
