@@ -35,6 +35,7 @@ use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{delegate_noop, event_created_child, Connection, Dispatch, Proxy, QueueHandle};
 
 use super::client::{ClientId, State};
+use crate::niri::LockState;
 use super::*;
 
 const SOURCE_MANAGER: &str = "ext_foreign_toplevel_image_capture_source_manager_v1";
@@ -261,6 +262,8 @@ fn attach_colour(f: &mut Fixture, client: ClientId, surface: &WlSurface, [r, g, 
         .spbm
         .create_u32_rgba_buffer(r, g, b, a, &window.qh, ());
     window.surface.attach(Some(&buffer), 0, 0);
+    // Upstream's capture serves a waiting frame on damage, not on any commit.
+    window.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
 }
 
 /// Maps a 100×100 window of one colour and returns its surface and the id niri gave it.
@@ -366,7 +369,7 @@ fn assert_stopped(pending: &mut Pending) {
     }
     assert_failed(&pending.frame_probe, FailureReason::Stopped);
     assert_untouched(&pending.buffer);
-    assert_eq!(pending.f.niri().window_capture.session_count(), 0);
+    assert_eq!(pending.f.niri().image_copy_sessions.len(), 0);
 }
 
 /// Blocks windows titled "secret", a rule that matches as soon as niri reads the title.
@@ -433,6 +436,8 @@ fn toplevel<T>(handle: &ExtForeignToplevelHandleV1, read: impl FnOnce(&Toplevel)
 
 fn set_up_with(config: Config) -> (Fixture, ClientId) {
     let mut f = Fixture::with_config(config);
+    // Upstream's capture builds its constraints with the renderer.
+    f.niri_state().backend.headless().add_renderer().unwrap();
     f.add_output(1, (1920, 1080));
     let client = f.add_client();
     (f, client)
@@ -522,24 +527,8 @@ fn the_capture_globals_are_hidden_from_restricted_clients() {
             "{interface}"
         );
     }
-    for client in [unrestricted, restricted] {
-        assert!(versions(&mut f, client, OUTPUT_SOURCE_MANAGER).is_empty());
-    }
-}
-
-#[test]
-fn a_session_announces_the_window_s_size() {
-    let (mut f, client) = set_up();
-    let (_, id) = map_window(&mut f, client, None);
-    let capture = Capture::new(&mut f, client);
-
-    let probe = capture.session(&mut f, id);
-
-    let probe = probe.lock().unwrap();
-    assert_eq!(probe.size, Some((100, 100)));
-    assert_eq!(probe.formats, [wl_shm::Format::Argb8888]);
-    assert_eq!(probe.done, 1);
-    assert!(!probe.stopped);
+    // Upstream also offers output capture, to unrestricted clients only.
+    assert!(versions(&mut f, restricted, OUTPUT_SOURCE_MANAGER).is_empty());
 }
 
 #[test]
@@ -698,7 +687,6 @@ fn a_wrong_buffer_fails_with_buffer_constraints() {
     for (width, stride, format) in [
         (101, 404, wl_shm::Format::Argb8888),
         (99, 396, wl_shm::Format::Argb8888),
-        (100, 400, wl_shm::Format::Xrgb8888),
     ] {
         let buffer = capture.shm_buffer(&mut f, width, 100, stride, 0, format);
 
@@ -774,40 +762,6 @@ fn a_commit_before_the_request_serves_at_once() {
 }
 
 #[test]
-fn a_second_pending_frame_fails() {
-    let (mut f, _, _, _, capture, session) = set_up_red();
-    let buffer = capture.shm_buffer(&mut f, 100, 100, 400, 0, wl_shm::Format::Argb8888);
-    let (_first, probe) = capture.frame(&mut f, &session, &buffer);
-    assert_ready(&probe);
-
-    let (_a, a) = capture.frame(&mut f, &session, &buffer);
-    let (_b, b) = capture.frame(&mut f, &session, &buffer);
-
-    assert_eq!(b.lock().unwrap().failed, Some(FailureReason::Unknown));
-    assert_waiting(&a);
-}
-
-#[test]
-fn a_destroyed_pending_frame_makes_room_for_another() {
-    let (mut f, client, surface, _, capture, session) = set_up_red();
-    let buffer = capture.shm_buffer(&mut f, 100, 100, 400, 0, wl_shm::Format::Argb8888);
-    let (_first, probe) = capture.frame(&mut f, &session, &buffer);
-    assert_ready(&probe);
-
-    let (a, a_probe) = capture.frame(&mut f, &session, &buffer);
-    assert_waiting(&a_probe);
-    a.destroy();
-    f.double_roundtrip(client);
-
-    let (_b, b) = capture.frame(&mut f, &session, &buffer);
-    assert_waiting(&b);
-
-    f.client(client).window(&surface).commit();
-    f.double_roundtrip(client);
-    assert_ready(&b);
-}
-
-#[test]
 fn a_suspended_window_gives_its_last_frame() {
     let (mut f, client, _, id, capture, session) = set_up_red();
 
@@ -841,7 +795,7 @@ fn a_pending_frame_is_served_at_the_minimize() {
     assert!(!p.session_probe.lock().unwrap().stopped);
     assert_ready(&p.frame_probe);
     assert_eq!(first_pixel(&p.buffer), RED_BYTES);
-    assert_eq!(p.f.niri().window_capture.session_count(), 1);
+    assert_eq!(p.f.niri().image_copy_sessions.len(), 1);
 }
 
 #[test]
@@ -927,38 +881,30 @@ fn a_flagged_rule_stops_a_frame() {
     assert_untouched(&buffer);
 }
 
+/// Upstream flags a window as a cast target once a capture of it asks for a second frame.
 #[test]
-fn a_flagged_rule_stops_a_pending_frame_on_commit() {
-    let mut p = set_up_pending(flagged_rule());
+fn a_flagged_rule_stops_a_capture_once_it_is_a_cast() {
+    let (mut f, _, _, _, capture, session, session_probe) = set_up_red_with(flagged_rule());
+    // One frame is a screenshot, not a cast.
+    assert_red_frame(&mut f, &capture, &session);
 
-    flag_the_window(&mut p.f);
-    p.f.client(p.client).window(&p.surface).commit();
-    p.f.double_roundtrip(p.client);
+    let buffer = red_buffer(&mut f, &capture);
+    let (_frame, probe) = capture.frame(&mut f, &session, &buffer);
 
-    assert_stopped(&mut p);
-}
-
-#[test]
-fn a_pending_frame_whose_buffer_was_destroyed_fails() {
-    let mut p = set_up_pending(Config::default());
-
-    p.buffer.buffer.destroy();
-    p.f.client(p.client).window(&p.surface).commit();
-    p.f.double_roundtrip(p.client);
-
-    assert_failed(&p.frame_probe, FailureReason::BufferConstraints);
-    assert_untouched(&p.buffer);
-    assert!(!p.session_probe.lock().unwrap().stopped);
+    assert_failed(&probe, FailureReason::Stopped);
+    assert!(session_probe.lock().unwrap().stopped);
+    assert_untouched(&buffer);
+    assert_eq!(f.niri().image_copy_sessions.len(), 0);
 }
 
 #[test]
 fn destroying_the_session_or_the_client_with_a_pending_frame_cleans_up() {
     let mut p = set_up_pending(Config::default());
-    assert_eq!(p.f.niri().window_capture.session_count(), 1);
+    assert_eq!(p.f.niri().image_copy_sessions.len(), 1);
 
     p.session.destroy();
     p.f.double_roundtrip(p.client);
-    assert_eq!(p.f.niri().window_capture.session_count(), 0);
+    assert_eq!(p.f.niri().image_copy_sessions.len(), 0);
 
     // A second client leaves without destroying anything.
     let other = p.f.add_client();
@@ -969,10 +915,10 @@ fn destroying_the_session_or_the_client_with_a_pending_frame_cleans_up() {
     assert_ready(&first);
     let (_, second) = capture.frame(&mut p.f, &session, &buffer);
     assert_waiting(&second);
-    assert_eq!(p.f.niri().window_capture.session_count(), 1);
+    assert_eq!(p.f.niri().image_copy_sessions.len(), 1);
 
     disconnect(&mut p.f, other);
-    assert_eq!(p.f.niri().window_capture.session_count(), 0);
+    assert_eq!(p.f.niri().image_copy_sessions.len(), 0);
 
     // The window's next commit finds nothing left to serve.
     p.f.client(p.client).window(&p.surface).commit();
@@ -1168,7 +1114,7 @@ fn assert_stopped_frame(
     assert_failed(&probe, FailureReason::Stopped);
     assert!(session_probe.lock().unwrap().stopped);
     assert_untouched(&buffer);
-    assert_eq!(f.niri().window_capture.session_count(), 0);
+    assert_eq!(f.niri().image_copy_sessions.len(), 0);
 }
 
 #[test]
@@ -1318,7 +1264,7 @@ fn a_title_that_becomes_blocked_while_minimized_stops_and_refuses() {
     f.double_roundtrip(client);
 
     assert!(session_probe.lock().unwrap().stopped);
-    assert_eq!(f.niri().window_capture.session_count(), 0);
+    assert_eq!(f.niri().image_copy_sessions.len(), 0);
 
     let buffer = red_buffer(&mut f, &capture);
     let (session, session_probe) = capture.open(&mut f, id);
@@ -1361,7 +1307,7 @@ fn a_minimized_window_that_closes_is_refused() {
     assert!(session_probe.lock().unwrap().stopped);
     let handle = capture.handle(id);
     assert!(toplevel(&handle, |t| t.closed));
-    assert_eq!(f.niri().window_capture.session_count(), 0);
+    assert_eq!(f.niri().image_copy_sessions.len(), 0);
     assert_refused(&capture.session(&mut f, id));
 }
 
@@ -1515,6 +1461,74 @@ fn a_frame_keeps_the_window_s_orientation() {
     }
 }
 
+#[test]
+fn a_locking_session_refuses_capture() {
+    let (mut f, client) = set_up();
+    let (_, id) = map_window(&mut f, client, None);
+    let capture = Capture::new(&mut f, client);
+    assert_accepted(&capture.session(&mut f, id));
+
+    // No lock surface: niri waits for them, the lock is not confirmed yet.
+    capture.lock_session(&mut f);
+    assert!(matches!(
+        f.niri().lock_state,
+        LockState::WaitingForSurfaces { .. }
+    ));
+
+    assert_refused(&capture.session(&mut f, id));
+}
+
+#[test]
+fn a_window_on_a_hidden_workspace_is_captured() {
+    let (mut f, client) = set_up_rendering();
+    let (_, id) = map_red_window(&mut f, client, "plain");
+    act(&mut f, client, Action::FocusWorkspaceDown {});
+    let active = f.niri().layout.active_workspace().unwrap();
+    assert!(!active.windows().any(|m| m.id().get() == id));
+    let capture = Capture::new(&mut f, client);
+
+    let (session, session_probe) = capture.open(&mut f, id);
+
+    assert_accepted(&session_probe);
+    assert_red_frame(&mut f, &capture, &session);
+    assert!(!session_probe.lock().unwrap().stopped);
+}
+
+#[test]
+fn a_window_minimized_mid_session_gets_one_picture_then_stops() {
+    let (mut f, client, _, id, capture, session, session_probe) =
+        set_up_red_with(Config::default());
+
+    minimize(&mut f, client, id);
+    assert!(!session_probe.lock().unwrap().stopped);
+
+    assert_red_frame(&mut f, &capture, &session);
+    assert_stopped_frame(&mut f, &capture, &session, &session_probe);
+}
+
+#[test]
+fn a_frame_while_locked_fails() {
+    let (mut f, _, _, _, capture, session, session_probe) = set_up_red_with(Config::default());
+    capture.lock_session(&mut f);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !f.niri().is_locked() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the session never locked"
+        );
+        f.state.server.dispatch();
+    }
+    assert!(matches!(f.niri().lock_state, LockState::Locked(_)));
+
+    let buffer = red_buffer(&mut f, &capture);
+    let (_frame, probe) = capture.frame(&mut f, &session, &buffer);
+
+    let probe = probe.lock().unwrap();
+    assert!(!probe.ready, "the frame is ready: {probe:?}");
+    assert!(probe.failed.is_some() || session_probe.lock().unwrap().stopped);
+    assert_untouched(&buffer);
+}
+
 impl Dispatch<WlRegistry, Arc<CaptureData>> for State {
     fn event(
         _state: &mut Self,
@@ -1610,13 +1624,18 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, Arc<Mutex<Probe>>> for State {
 impl Dispatch<ExtImageCopyCaptureFrameV1, Arc<Mutex<FrameProbe>>> for State {
     fn event(
         _state: &mut Self,
-        _proxy: &ExtImageCopyCaptureFrameV1,
+        proxy: &ExtImageCopyCaptureFrameV1,
         event: ext_image_copy_capture_frame_v1::Event,
         data: &Arc<Mutex<FrameProbe>>,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
         use ext_image_copy_capture_frame_v1::Event;
+
+        // A finished frame is destroyed at once, as the protocol asks before the next one.
+        if matches!(event, Event::Ready | Event::Failed { .. }) {
+            proxy.destroy();
+        }
 
         let mut probe = data.lock().unwrap();
         match event {

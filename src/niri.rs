@@ -1038,6 +1038,10 @@ impl State {
             // in the dmabuf formats or device alone doesn't matter to us here
             // (and if it does, polling is not the way to check for it).
             let constraints = if let Some(id) = image_copy_capture_impl::source_mapped_id(&source) {
+                // Melibea's capture rules; a minimized window gets its picture here.
+                if let Some(keep) = self.refresh_window_capture_session(s, id) {
+                    return keep;
+                }
                 let Some((mapped, o)) = self.niri.find_mapped_output_by_id(id) else {
                     // The window was closed.
                     return false;
@@ -6364,7 +6368,7 @@ impl Niri {
     ///
     /// Returns `true` if it succeeded and `false` otherwise.
     #[allow(clippy::too_many_arguments)]
-    fn capture_image_copy_frame(
+    pub fn capture_image_copy_frame(
         &self,
         renderer: &mut GlesRenderer,
         s: &mut ImageCopySession,
@@ -6516,6 +6520,10 @@ impl Niri {
             let Some(id) = image_copy_capture_impl::source_mapped_id(&source) else {
                 continue;
             };
+            // Melibea: no pixels of a window a rule blocked since the refresh.
+            if self.capturable_window(id).is_none() {
+                continue;
+            }
             let Some((mapped, Some(win_output))) = self.find_mapped_output_by_id(id) else {
                 continue;
             };

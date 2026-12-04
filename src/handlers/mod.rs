@@ -3,6 +3,7 @@ mod compositor;
 pub mod image_copy_capture;
 mod layer_shell;
 pub mod virtual_keyboard;
+pub mod window_capture;
 mod xdg_shell;
 
 use std::fs::File;

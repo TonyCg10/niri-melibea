@@ -19,4 +19,5 @@ mod suspend;
 mod transactions;
 mod veil;
 mod virtual_pointer;
+mod window_capture;
 mod window_opening;

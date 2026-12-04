@@ -164,7 +164,7 @@ pub fn window_capture_constraints(
     }
 }
 
-fn capture_dmabuf_constraints(
+pub fn capture_dmabuf_constraints(
     renderer: &GlesRenderer,
     render_node: Option<DrmNode>,
     needs_alpha: bool,
@@ -283,6 +283,15 @@ impl ImageCopyCaptureHandler for State {
 
     fn capture_constraints(&mut self, source: &ImageCaptureSource) -> Option<BufferConstraints> {
         if let Some(id) = source_mapped_id(source) {
+            // Melibea's capture rules, judged by window rules still waiting for the next refresh.
+            self.niri.refresh_window_rules();
+            if !self.window_capture_allowed(id) {
+                return None;
+            }
+            if let Some(constraints) = self.minimized_window_capture_constraints(id) {
+                return Some(constraints);
+            }
+
             let Some((mapped, Some(output))) = self.niri.find_mapped_output_by_id(id) else {
                 return None;
             };
@@ -364,6 +373,11 @@ impl ImageCopyCaptureHandler for State {
     }
 
     fn frame(&mut self, session: &SessionRef, frame: Frame) {
+        // Melibea's capture rules; a minimized window is served here.
+        let Some(frame) = self.window_capture_frame(session, frame) else {
+            return;
+        };
+
         let Some(s) = self
             .niri
             .image_copy_sessions

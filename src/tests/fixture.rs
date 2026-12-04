@@ -108,8 +108,6 @@ impl Fixture {
     }
 
     /// Adds a client niri treats as restricted, as it does a sandboxed one.
-    // Only the parked window capture tests use it; M2 revives them.
-    #[allow(dead_code)]
     pub fn add_restricted_client(&mut self) -> ClientId {
         self.add_client_with(true)
     }
