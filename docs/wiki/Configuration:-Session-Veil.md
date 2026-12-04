@@ -51,7 +51,8 @@ From 0 to 65535 milliseconds; 3000 by default.
 - **Black never lasts.** Without a wake, the veil fades in after `black-cap-ms`. This covers a refused suspend, a failed power off or log out, and a shell that died after `veil-out`.
 - **Input passes.** The veil holds no input. The key or click that wakes the screen reaches the focused window.
 - **The lock.** Locking the session does not touch the veil. A lock taken while the veil is black stays hidden until the veil fades in.
-- **Captures.** Screenshots and screencasts show the veil too.
+- **Captures.** Screenshots and screencasts show the veil too. `do-screen-transition` leaves it out of the picture it fades from.
+- **Clients under a black veil.** While the veil is fully black, niri draws nothing under it. Surfaces under it get no presentation feedback for those frames and get frame callbacks only from niri's one-second fallback, not at the output's refresh rate. A client therefore cannot learn from `wp_presentation` or frame callbacks that it is on screen while the veil is black. The shell should send `veil-in` once it has committed its first buffer on every output, and leave the rest to the startup cap.
 - **Reduced motion.** With `animations { off; }` both fades are cuts. The wait for every output stays.
 
 The fades use the curve `cubic-bezier(0.22, 0.25, 0, 1)`.
