@@ -451,6 +451,12 @@ fn wait_for_timers(
 }
 
 #[test]
+fn a_session_off_a_tty_starts_clear() {
+    let mut f = Fixture::new();
+    assert!(matches!(f.niri().veil.phase(), VeilPhase::Clear));
+}
+
+#[test]
 fn startup_veil_waits_for_outputs_and_the_shell() {
     let mut f = Fixture::with_startup_veil(Config::default());
     f.add_output(1, (1920, 1080));

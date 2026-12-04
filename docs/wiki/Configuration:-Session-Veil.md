@@ -47,7 +47,7 @@ From 0 to 65535 milliseconds; 3000 by default.
 
 - **Fade out.** `veil-out` fades every output to black over 350 ms and keeps it black. A second request while black or fading out does nothing. Before the system sleeps, logind's `PrepareForSleep` does the same, so a fade the shell already asked for is never restarted. niri takes no sleep inhibitor of its own.
 - **Wake.** Resuming from sleep, switching back to niri's VT and powering the monitors on after `power-off-monitors` hold every output black. niri queues a frame on every output, even one with nothing new to show. An output is ready at its first completed page flip after the wake. When every enabled output is ready, niri waits `margin-ms` and fades all of them in together over 500 ms. An output that never flips does not keep the others black past `wait-timeout-ms`. An output unplugged during the wait is no longer waited for.
-- **Startup.** niri starts black and waits for every output, then for the shell's `veil-in`, at most `startup-cap-ms` after the outputs are ready.
+- **Startup.** On a TTY, niri starts black and waits for every output, then for the shell's `veil-in`, at most `startup-cap-ms` after the outputs are ready. A nested (winit) or headless niri starts clear.
 - **Black never lasts.** Without a wake, the veil fades in after `black-cap-ms`. This covers a refused suspend, a failed power off or log out, and a shell that died after `veil-out`.
 - **Input passes.** The veil holds no input. The key or click that wakes the screen reaches the focused window.
 - **The lock.** Locking the session does not touch the veil. A lock taken while the veil is black stays hidden until the veil fades in.

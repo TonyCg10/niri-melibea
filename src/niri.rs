@@ -2393,7 +2393,12 @@ impl Niri {
         animation_clock.set_rate(rate);
         animation_clock.set_complete_instantly(config_.animations.off);
 
-        let veil = Veil::new(veil_config(&config_), get_monotonic_time());
+        let mut veil = Veil::new(veil_config(&config_), get_monotonic_time());
+        // Only a session on a TTY starts black: a nested niri (winit) or a headless one has no
+        // monitors to wake together and no shell bound to send `VeilIn`.
+        if !matches!(backend, Backend::Tty(_)) {
+            veil.clear();
+        }
 
         let layout = Layout::new(animation_clock.clone(), &config_);
 
@@ -6765,6 +6770,13 @@ impl Niri {
 
     /// Arms a timer for the veil's next deadline, so a cap or a timeout fires even when nothing
     /// redraws (monitors off, a static black screen).
+    /// Puts the veil back in its startup wait, as a TTY session starts (for tests).
+    #[cfg(test)]
+    pub(crate) fn restart_startup_veil(&mut self) {
+        self.veil = Veil::new(veil_config(&self.config.borrow()), get_monotonic_time());
+        self.schedule_veil_timer();
+    }
+
     fn schedule_veil_timer(&mut self) {
         if let Some(token) = self.veil_timer.take() {
             self.event_loop.remove(token);
