@@ -137,10 +137,11 @@ impl Veil {
         }
         match self.phase {
             VeilPhase::Clear => self.phase = VeilPhase::FadingOut { start: now },
-            VeilPhase::FadingIn { start } => {
-                // Turn back from where the fade in is, not from full black.
-                let left = 1. - progress(now, start, self.config.into);
-                let start = now.saturating_sub(self.config.out.mul_f64(left));
+            VeilPhase::FadingIn { .. } => {
+                // Turn back from the alpha on screen: the fade out starts at the point of its
+                // curve that has this alpha.
+                let done = self.curve_progress_at(f64::from(self.alpha(now)));
+                let start = now.saturating_sub(self.config.out.mul_f64(done));
                 self.phase = VeilPhase::FadingOut { start };
             }
             VeilPhase::Waiting { .. } => {
@@ -191,6 +192,13 @@ impl Veil {
         }
     }
 
+    /// An output went away: a flip it made no longer counts if one by the same name comes back.
+    pub fn output_removed(&mut self, name: &str) {
+        if let VeilPhase::Waiting { ready, .. } = &mut self.phase {
+            ready.remove(name);
+        }
+    }
+
     /// The shell's word at startup: its bar is on every output.
     pub fn shell_ready(&mut self) {
         if let VeilPhase::Waiting { shell_ready, .. } = &mut self.phase {
@@ -202,9 +210,10 @@ impl Veil {
     pub fn fade_in_now(&mut self, now: Duration) {
         match self.phase {
             VeilPhase::Clear | VeilPhase::FadingIn { .. } => (),
-            VeilPhase::FadingOut { start } => {
-                let done = progress(now, start, self.config.out);
-                let start = now.saturating_sub(self.config.into.mul_f64(1. - done));
+            VeilPhase::FadingOut { .. } => {
+                // Fading in, alpha is 1 - y(p): start at the p that gives the alpha on screen.
+                let done = self.curve_progress_at(1. - f64::from(self.alpha(now)));
+                let start = now.saturating_sub(self.config.into.mul_f64(done));
                 self.phase = VeilPhase::FadingIn { start };
             }
             VeilPhase::Black { .. } | VeilPhase::Waiting { .. } => {
@@ -212,6 +221,21 @@ impl Veil {
             }
         }
         self.last_ready = None;
+    }
+
+    /// The linear progress at which the curve reaches `y`. The curve rises monotonically from 0
+    /// to 1, so a bisection finds it.
+    fn curve_progress_at(&self, y: f64) -> f64 {
+        let (mut lo, mut hi) = (0., 1.);
+        for _ in 0..32 {
+            let mid = (lo + hi) / 2.;
+            if self.curve.y(mid) < y {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        (lo + hi) / 2.
     }
 
     /// Whether this is the startup wait, where `VeilIn` is the shell's ready signal.
@@ -596,6 +620,56 @@ mod tests {
         assert!(matches!(veil.phase(), VeilPhase::FadingOut { .. }));
         assert!(veil.alpha(ms(250)) < 1.);
         assert_eq!(veil.alpha(ms(250 + 350)), 1.);
+    }
+
+    #[test]
+    fn turning_a_fade_back_keeps_alpha_continuous() {
+        // Start a second in, so a turned-back start is never before zero.
+        let t0 = 1000;
+        for at in [50, 125, 250, 375, 450] {
+            let at = t0 + at;
+            let mut veil = clear_veil();
+            veil.wake(ms(t0));
+            veil.fade_in_now(ms(t0));
+            let before = veil.alpha(ms(at));
+            veil.fade_out(ms(at));
+            let after = veil.alpha(ms(at));
+            assert!(
+                (before - after).abs() < 0.005,
+                "fade in turned back at {at} ms: {before} -> {after}"
+            );
+            // And it still goes on to black within one fade out.
+            assert_eq!(veil.alpha(ms(at + 350)), 1.);
+        }
+        for at in [35, 90, 175, 260, 315] {
+            let at = t0 + at;
+            let mut veil = clear_veil();
+            veil.fade_out(ms(t0));
+            let before = veil.alpha(ms(at));
+            veil.fade_in_now(ms(at));
+            let after = veil.alpha(ms(at));
+            assert!(
+                (before - after).abs() < 0.005,
+                "fade out turned back at {at} ms: {before} -> {after}"
+            );
+            assert_eq!(veil.alpha(ms(at + 500)), 0.);
+        }
+    }
+
+    #[test]
+    fn a_removed_output_forgets_its_flip() {
+        let all = outputs(&[DP1, DP2]);
+        let mut veil = clear_veil();
+        veil.wake(ms(0));
+        veil.output_ready(DP1, ms(100));
+        veil.output_ready(DP2, ms(200));
+        veil.output_removed(DP2);
+        // DP-2 comes back under the same name: its old flip does not count.
+        veil.advance(ms(1000), &all);
+        assert!(matches!(veil.phase(), VeilPhase::Waiting { .. }));
+        veil.output_ready(DP2, ms(1000));
+        veil.advance(ms(1300), &all);
+        assert!(matches!(veil.phase(), VeilPhase::FadingIn { .. }));
     }
 
     #[test]
