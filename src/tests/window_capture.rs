@@ -881,6 +881,25 @@ fn a_flagged_rule_stops_a_frame() {
     assert_untouched(&buffer);
 }
 
+/// The minimize itself unfocuses the window: its waiting frame is judged by the rules after it.
+#[test]
+fn a_minimize_that_makes_a_rule_match_stops_the_waiting_frame() {
+    let config = Config::parse_mem(
+        r#"
+        window-rule {
+            match is-focused=false
+            block-out-from "screen-capture"
+        }
+        "#,
+    )
+    .unwrap();
+    let mut p = set_up_pending(config);
+
+    minimize(&mut p.f, p.client, p.id);
+
+    assert_stopped(&mut p);
+}
+
 /// Upstream flags a window as a cast target once a capture of it asks for a second frame.
 #[test]
 fn a_flagged_rule_stops_a_capture_once_it_is_a_cast() {

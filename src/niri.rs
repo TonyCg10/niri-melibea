@@ -1002,6 +1002,8 @@ impl State {
         self.ipc_refresh_casts();
 
         self.niri.refresh_window_rules();
+        // Melibea: judges window captures by the rules just recomputed.
+        self.refresh_window_captures();
         self.refresh_ipc_outputs();
         self.ipc_refresh_layout();
         self.ipc_refresh_minimize_shelf();
@@ -1043,9 +1045,10 @@ impl State {
             // in the dmabuf formats or device alone doesn't matter to us here
             // (and if it does, polling is not the way to check for it).
             let constraints = if let Some(id) = image_copy_capture_impl::source_mapped_id(&source) {
-                // Melibea's capture rules; a minimized window gets its picture here.
-                if let Some(keep) = self.refresh_window_capture_session(s, id) {
-                    return keep;
+                // Melibea: a minimized window keeps its session; refresh_window_captures() judges
+                // it.
+                if self.niri.is_minimized_window(id) {
+                    return true;
                 }
                 let Some((mapped, o)) = self.niri.find_mapped_output_by_id(id) else {
                     // The window was closed.

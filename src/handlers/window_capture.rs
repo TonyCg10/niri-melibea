@@ -75,6 +75,13 @@ impl Niri {
 
         Some(Capturable { mapped, minimized })
     }
+
+    /// Whether the window is held minimized, whatever the capture rule says of it.
+    pub fn is_minimized_window(&self, id: MappedId) -> bool {
+        self.layout
+            .minimized_windows_with_scales()
+            .any(|(mapped, ..)| mapped.id() == id)
+    }
 }
 
 impl State {
@@ -110,8 +117,9 @@ impl State {
     ///
     /// Gives the frame back for upstream's handler when the source is not a window or the window
     /// is visible. Otherwise answers it: `stopped`, with its session, for a window that may not be
-    /// captured or whose minimize the session already had its picture of; served at once for a
-    /// minimized window, which commits nothing its client could wait for.
+    /// captured or whose minimize the session already had its picture of. A minimized window's
+    /// frame waits for `refresh_window_captures()`, which judges it by the rules of this refresh:
+    /// a minimize in the same dispatch has not changed them yet.
     pub fn window_capture_frame(&mut self, session: &SessionRef, frame: Frame) -> Option<Frame> {
         let Some(id) = source_mapped_id(&session.source()) else {
             return Some(frame);
@@ -135,49 +143,60 @@ impl State {
             return None;
         }
 
-        let mut sessions = mem::take(&mut self.niri.image_copy_sessions);
-        match sessions.iter_mut().find(|s| s.session == *session) {
+        match self
+            .niri
+            .image_copy_sessions
+            .iter_mut()
+            .find(|s| s.session == *session)
+        {
             // Same as upstream: one frame in flight at a time.
             Some(s) if s.pending_frame.is_some() => frame.fail(CaptureFailureReason::Unknown),
             Some(s) => {
                 s.pending_frame = Some(frame);
                 s.frames_requested = s.frames_requested.saturating_add(1);
-                self.serve_minimized_window_capture(s);
             }
             None => frame.fail(CaptureFailureReason::Unknown),
         }
-        sessions.append(&mut self.niri.image_copy_sessions);
-        self.niri.image_copy_sessions = sessions;
 
         None
     }
 
-    /// Melibea's part of the refresh of a window session.
-    ///
-    /// `Some(false)` stops a session whose window may no longer be captured. `Some(true)` keeps a
-    /// minimized window's session and serves its waiting frame, the picture of this minimize.
-    /// `None` leaves a visible window to upstream's refresh.
-    pub fn refresh_window_capture_session(
-        &mut self,
-        s: &mut ImageCopySession,
-        id: MappedId,
-    ) -> Option<bool> {
-        let Some(capturable) = self.niri.capturable_window(id) else {
-            return Some(false);
-        };
-        let served = minimized_served(&s.session);
-        let Some((_, serial)) = capturable.minimized else {
-            served.set(None);
-            return None;
-        };
-
-        if s.pending_frame.is_some() {
-            if served.get() == Some(serial) {
-                return Some(false);
-            }
-            self.serve_minimized_window_capture(s);
+    /// Judges every window session by the window rules just recomputed: stops those whose window
+    /// may no longer be captured and serves a minimized window's waiting frame, the picture of
+    /// this minimize. Runs in `State::refresh()` after `refresh_window_rules()`, since the same
+    /// refresh can change what a rule matches (a minimize unfocuses the window).
+    pub fn refresh_window_captures(&mut self) {
+        if self.niri.image_copy_sessions.is_empty() {
+            return;
         }
-        Some(true)
+
+        let mut sessions = mem::take(&mut self.niri.image_copy_sessions);
+        sessions.retain_mut(|s| {
+            let Some(id) = source_mapped_id(&s.session.source()) else {
+                return true;
+            };
+            // Dropping a session sends `stopped` and fails its waiting frame.
+            let Some(capturable) = self.niri.capturable_window(id) else {
+                return false;
+            };
+            let served = minimized_served(&s.session);
+            let Some((_, serial)) = capturable.minimized else {
+                served.set(None);
+                return true;
+            };
+
+            if s.pending_frame.is_some() {
+                if served.get() == Some(serial) {
+                    return false;
+                }
+                self.serve_minimized_window_capture(s);
+            }
+            true
+        });
+        sessions.append(&mut self.niri.image_copy_sessions);
+        self.niri.image_copy_sessions = sessions;
+
+        self.niri.image_copy_capture_state.cleanup();
     }
 
     /// Fails the frame with `stopped` and stops its session.
