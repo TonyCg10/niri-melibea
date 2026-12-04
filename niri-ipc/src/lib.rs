@@ -377,7 +377,9 @@ pub enum Action {
     /// Fade the session veil in now.
     ///
     /// At startup it is the shell's word that its bar is on every output: the veil still waits
-    /// for every output to flip first.
+    /// for every output to flip first. Send it once the bar has committed its first buffer on
+    /// every output: under an opaque veil, frame callbacks come only from the one-second fallback
+    /// and there is no presentation feedback.
     #[cfg_attr(feature = "clap", clap(about = "Fade the session veil in"))]
     VeilIn {},
     /// Toggle fullscreen on a window.

@@ -419,7 +419,7 @@ pub struct Niri {
     /// The session veil: one black layer over every output, above the lock.
     pub veil: Veil,
     /// Timer for the veil's next deadline (a cap, a timeout, a margin).
-    pub veil_timer: Option<RegistrationToken>,
+    pub(crate) veil_timer: Option<RegistrationToken>,
     /// Set while capturing the screen for `do_screen_transition`: that picture must not carry
     /// the veil, which keeps drawing on top of it.
     veil_hidden: Cell<bool>,
@@ -6614,7 +6614,7 @@ impl Niri {
 
     /// Arms a timer for the veil's next deadline, so a cap or a timeout fires even when nothing
     /// redraws (monitors off, a static black screen).
-    pub fn schedule_veil_timer(&mut self) {
+    fn schedule_veil_timer(&mut self) {
         if let Some(token) = self.veil_timer.take() {
             self.event_loop.remove(token);
         }
