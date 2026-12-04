@@ -194,7 +194,17 @@ const VEIL_COLOR: [f32; 4] = [0., 0., 0., 1.];
 
 /// The veil's settings: its config block, with both fades cut when animations are off.
 fn veil_config(config: &Config) -> VeilConfig {
-    VeilConfig::default().with_reduced_motion(config.animations.off)
+    let block = config.veil;
+    let ms = |ms: u16| Duration::from_millis(u64::from(ms));
+    VeilConfig {
+        enabled: !block.off,
+        margin: ms(block.margin_ms),
+        wait_timeout: ms(block.wait_timeout_ms),
+        black_cap: ms(block.black_cap_ms),
+        startup_cap: ms(block.startup_cap_ms),
+        ..VeilConfig::default()
+    }
+    .with_reduced_motion(config.animations.off)
 }
 
 // We'll try to send frame callbacks at least once a second. We'll make a timer that fires once a
@@ -1510,6 +1520,10 @@ impl State {
         self.niri
             .clock
             .set_complete_instantly(config.animations.off);
+
+        self.niri.veil.set_config(veil_config(&config));
+        self.niri.schedule_veil_timer();
+        self.niri.queue_redraw_all();
 
         *CHILD_ENV.write().unwrap() = mem::take(&mut config.environment);
 

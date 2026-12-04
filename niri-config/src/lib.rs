@@ -43,6 +43,7 @@ pub mod misc;
 pub mod output;
 pub mod recent_windows;
 pub mod utils;
+pub mod veil;
 pub mod window_rule;
 pub mod workspace;
 
@@ -63,6 +64,7 @@ use crate::recent_windows::RecentWindowsPart;
 pub use crate::recent_windows::{MruDirection, MruFilter, MruPreviews, MruScope, RecentWindows};
 pub use crate::utils::FloatOrInt;
 use crate::utils::{Flag, MergeWith as _};
+pub use crate::veil::Veil;
 pub use crate::window_rule::{
     FloatingPosition, PopupsRule, RelativeTo, ResolvedPopupsRules, WindowRule,
 };
@@ -94,6 +96,8 @@ pub struct Config {
     pub minimize_drop_zone: Option<MinimizeDropZone>,
     /// Strip along the left edge whose occupancy is reported. `None`: the feature is off.
     pub minimize_shelf: Option<MinimizeShelf>,
+    /// The session veil's timing.
+    pub veil: Veil,
     pub environment: Environment,
     pub xwayland_satellite: XwaylandSatellite,
     pub window_rules: Vec<WindowRule>,
@@ -264,6 +268,10 @@ where
                 "minimize-shelf" => {
                     let shelf = MinimizeShelf::decode_node(node, ctx)?;
                     config.borrow_mut().minimize_shelf = Some(shelf);
+                }
+                "veil" => {
+                    let veil = Veil::decode_node(node, ctx)?;
+                    config.borrow_mut().veil = veil;
                 }
                 "binding-mode-indicator" => {
                     let part = BindingModeIndicatorPart::decode_node(node, ctx)?;
@@ -779,6 +787,64 @@ mod tests {
             "minimize-drop-zone { corner \"bottom-left\"; radius -1; anchor x=1 y=1 width=40 height=40; }",
             "minimize-drop-zone { corner \"bottom-left\"; radius 200; anchor x=1 y=1 width=0 height=40; }",
             "minimize-drop-zone { corner \"bottom-left\"; radius 200; anchor x=1 y=1 width=40 height=-5; }",
+        ] {
+            assert!(Config::parse_mem(text).is_err(), "accepted: {text}");
+        }
+    }
+
+    #[test]
+    fn veil_block_defaults() {
+        let default = Veil {
+            off: false,
+            margin_ms: 300,
+            wait_timeout_ms: 6000,
+            black_cap_ms: 8000,
+            startup_cap_ms: 3000,
+        };
+        assert_eq!(Config::parse_mem("").unwrap().veil, default);
+        assert_eq!(Config::parse_mem("veil {}").unwrap().veil, default);
+        assert_eq!(Veil::default(), default);
+
+        let config = Config::parse_mem("veil { margin-ms 100; black-cap-ms 2000; }").unwrap();
+        assert_eq!(
+            config.veil,
+            Veil {
+                margin_ms: 100,
+                black_cap_ms: 2000,
+                ..default
+            }
+        );
+
+        let config = Config::parse_mem(
+            "veil { margin-ms 0; wait-timeout-ms 1; black-cap-ms 2; startup-cap-ms 3; }",
+        )
+        .unwrap();
+        assert_eq!(
+            config.veil,
+            Veil {
+                off: false,
+                margin_ms: 0,
+                wait_timeout_ms: 1,
+                black_cap_ms: 2,
+                startup_cap_ms: 3,
+            }
+        );
+    }
+
+    #[test]
+    fn veil_off() {
+        let config = Config::parse_mem("veil { off; }").unwrap();
+        assert!(config.veil.off);
+        assert_eq!(config.veil.margin_ms, 300);
+    }
+
+    #[test]
+    fn invalid_veil_values_are_errors() {
+        for text in [
+            "veil { margin-ms -1; }",
+            "veil { wait-timeout-ms 70000; }",
+            "veil { black-cap-ms \"long\"; }",
+            "veil { unknown 1; }",
         ] {
             assert!(Config::parse_mem(text).is_err(), "accepted: {text}");
         }
@@ -1962,6 +2028,13 @@ mod tests {
                     ),
                 },
             ),
+            veil: Veil {
+                off: false,
+                margin_ms: 300,
+                wait_timeout_ms: 6000,
+                black_cap_ms: 8000,
+                startup_cap_ms: 3000,
+            },
             environment: Environment(
                 [
                     EnvironmentVariable {

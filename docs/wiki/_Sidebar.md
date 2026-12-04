@@ -37,6 +37,7 @@
 * [Recent Windows](./Configuration:-Recent-Windows.md)
 * [Minimize Drop Zone](./Configuration:-Minimize-Drop-Zone.md)
 * [Minimize Shelf](./Configuration:-Minimize-Shelf.md)
+* [Session Veil](./Configuration:-Session-Veil.md)
 * [Debug Options](./Configuration:-Debug-Options.md)
 * [Include](./Configuration:-Include.md)
 

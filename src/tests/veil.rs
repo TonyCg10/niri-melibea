@@ -363,3 +363,58 @@ fn input_passes_while_waiting() {
     f.niri_state().update_keyboard_focus();
     assert_eq!(f.niri().keyboard_focus.surface(), Some(&server_surface));
 }
+
+// Configuration.
+
+fn fixture_with(text: &str) -> (Fixture, Duration) {
+    let config = Config::parse_mem(text).unwrap();
+    let mut f = Fixture::with_config(config);
+    f.add_output(1, (1920, 1080));
+    let base = f.niri().clock.now_unadjusted();
+    (f, base)
+}
+
+#[test]
+fn config_off_never_veils() {
+    let (mut f, base) = fixture_with("veil { off; }");
+    set_time(f.niri(), base);
+    run(&mut f, Action::VeilOut {});
+    f.niri().veil_wake();
+    assert_eq!(f.niri().veil.phase(), &VeilPhase::Clear);
+}
+
+#[test]
+fn config_times_reach_the_veil() {
+    let (mut f, _) = fixture_with(
+        "veil { margin-ms 100; wait-timeout-ms 2000; black-cap-ms 4000; startup-cap-ms 500; }",
+    );
+    let c = f.niri().veil.config();
+    assert!(c.enabled);
+    assert_eq!(c.margin, ms(100));
+    assert_eq!(c.wait_timeout, ms(2000));
+    assert_eq!(c.black_cap, ms(4000));
+    assert_eq!(c.startup_cap, ms(500));
+    assert_eq!(c.out, ms(350));
+    assert_eq!(c.into, ms(500));
+}
+
+#[test]
+fn animations_off_cut_to_black() {
+    let (mut f, base) = fixture_with("animations { off; }");
+    set_time(f.niri(), base);
+    run(&mut f, Action::VeilOut {});
+    assert!(matches!(f.niri().veil.phase(), VeilPhase::Black { .. }));
+}
+
+#[test]
+fn reload_applies_the_veil_block() {
+    let (mut f, base) = fixture_with("");
+    set_time(f.niri(), base);
+    run(&mut f, Action::VeilOut {});
+    assert!(matches!(f.niri().veil.phase(), VeilPhase::FadingOut { .. }));
+
+    let config = Config::parse_mem("veil { off; }").unwrap();
+    f.niri_state().reload_config(Ok(config));
+    assert_eq!(f.niri().veil.phase(), &VeilPhase::Clear);
+    assert!(!f.niri().veil.config().enabled);
+}
