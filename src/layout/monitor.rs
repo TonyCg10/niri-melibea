@@ -560,7 +560,7 @@ impl<W: LayoutElement> Monitor<W> {
 
         // After adding a new window, workspace becomes this output's own.
         if workspace.name().is_none() {
-            workspace.original_output = OutputId::new(&self.output);
+            workspace.original_outputs = vec![OutputId::new(&self.output)];
         }
 
         if workspace_idx == self.workspaces.len() - 1 {
@@ -605,7 +605,7 @@ impl<W: LayoutElement> Monitor<W> {
 
         // After adding a new window, workspace becomes this output's own.
         if workspace.name().is_none() {
-            workspace.original_output = OutputId::new(&self.output);
+            workspace.original_outputs = vec![OutputId::new(&self.output)];
         }
 
         if workspace_idx == self.workspaces.len() - 1 {
@@ -642,7 +642,7 @@ impl<W: LayoutElement> Monitor<W> {
         workspace.add_restored_tile(tile, anchor, width, is_full_width, is_floating);
 
         if workspace.name().is_none() {
-            workspace.original_output = OutputId::new(&self.output);
+            workspace.original_outputs = vec![OutputId::new(&self.output)];
         }
 
         if workspace_idx == self.workspaces.len() - 1 {
@@ -671,7 +671,7 @@ impl<W: LayoutElement> Monitor<W> {
 
         // After adding a new window, workspace becomes this output's own.
         if workspace.name().is_none() {
-            workspace.original_output = OutputId::new(&self.output);
+            workspace.original_outputs = vec![OutputId::new(&self.output)];
         }
 
         // Since we're adding window to an existing column, the workspace isn't empty, and
@@ -820,13 +820,13 @@ impl<W: LayoutElement> Monitor<W> {
     }
 
     pub fn move_down_or_to_workspace_down(&mut self) {
-        if !self.active_workspace().move_down() {
+        if !self.active_workspace().move_down(true) {
             self.move_to_workspace_down(ActivateWindow::Smart);
         }
     }
 
     pub fn move_up_or_to_workspace_up(&mut self) {
-        if !self.active_workspace().move_up() {
+        if !self.active_workspace().move_up(true) {
             self.move_to_workspace_up(ActivateWindow::Smart);
         }
     }
@@ -1676,14 +1676,18 @@ impl<W: LayoutElement> Monitor<W> {
         (InsertWorkspace::NewAt(last_idx + 1), dummy)
     }
 
-    pub fn render_above_top_layer(&self) -> bool {
+    pub fn fullscreen_window_above_top_layer(&self) -> Option<&W> {
         // Render above the top layer only if the view is stationary.
         if self.workspace_switch.is_some() || self.overview_progress.is_some() {
-            return false;
+            return None;
         }
 
         let ws = &self.workspaces[self.active_workspace_idx];
-        ws.render_above_top_layer()
+        ws.fullscreen_window_above_top_layer()
+    }
+
+    pub fn render_above_top_layer(&self) -> bool {
+        self.fullscreen_window_above_top_layer().is_some()
     }
 
     pub fn render_insert_hint_between_workspaces<R: NiriRenderer>(

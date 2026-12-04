@@ -19,7 +19,7 @@ use smithay::reexports::wayland_server::protocol::wl_output;
 use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{self, Resource, WEnum};
-use smithay::utils::{Logical, Rectangle, Serial};
+use smithay::utils::{Logical, Point, Rectangle, Serial};
 use smithay::wayland::compositor::{
     add_blocker, add_pre_commit_hook, with_states, BufferAssignment, CompositorHandler as _,
     HookId, SurfaceAttributes,
@@ -1164,8 +1164,8 @@ impl State {
         let mon = mon.or_else(|| {
             rules
                 .open_on_output
-                .as_deref()
-                .and_then(|name| {
+                .iter()
+                .find_map(|name| {
                     self.niri
                         .global_space
                         .outputs()
@@ -1375,12 +1375,17 @@ impl State {
     }
 
     fn unconstrain_window_popup(&self, popup: &PopupKind, window: &Window) {
+        let ime = matches!(popup, PopupKind::InputMethod(_));
+
         // The target geometry for the positioner should be relative to its parent's geometry, so
         // we will compute that here.
-        let mut target = self.niri.layout.popup_target_rect(window);
+        let mut target = self.niri.layout.popup_target_rect(window, ime);
         target.loc -= get_popup_toplevel_coords(popup).to_f64();
 
-        self.position_popup_within_rect(popup, target, true);
+        let geo_off = window.geometry().loc.to_f64();
+
+        // Don't add padding for IME popups; better to give them more space.
+        self.position_popup_within_rect(popup, geo_off, target, !ime);
     }
 
     pub fn unconstrain_layer_shell_popup(
@@ -1414,8 +1419,11 @@ impl State {
         target.loc -= layer_geo.loc;
         target.loc -= get_popup_toplevel_coords(popup);
 
+        // Layer surfaces don't have geometry.
+        let geo_off = Point::new(0., 0.);
+
         // Don't add padding to layer-shell popups. It's not really needed, and it's unexpected.
-        self.position_popup_within_rect(popup, target.to_f64(), false);
+        self.position_popup_within_rect(popup, geo_off, target.to_f64(), false);
     }
 
     pub fn unconstrain_lock_popup(&self, popup: &PopupKind, output: &Output) {
@@ -1427,13 +1435,17 @@ impl State {
 
         target.loc -= get_popup_toplevel_coords(popup);
 
+        // Lock surfaces don't have geometry.
+        let geo_off = Point::new(0., 0.);
+
         // Don't add padding to lock popups.
-        self.position_popup_within_rect(popup, target.to_f64(), false);
+        self.position_popup_within_rect(popup, geo_off, target.to_f64(), false);
     }
 
     fn position_popup_within_rect(
         &self,
         popup: &PopupKind,
+        geo_off: Point<f64, Logical>,
         target: Rectangle<f64, Logical>,
         padding: bool,
     ) {
@@ -1450,6 +1462,11 @@ impl State {
                 });
             }
             PopupKind::InputMethod(popup) => {
+                // IME popups are positioned in surface-local coordinates, but target is in
+                // geometry-relative coordinates.
+                let mut target = target;
+                target.loc += geo_off;
+
                 let text_input_rectangle = popup.text_input_rectangle();
                 let mut bbox =
                     utils::bbox_from_surface_tree(popup.wl_surface(), text_input_rectangle.loc)
@@ -1461,7 +1478,7 @@ impl State {
                     bbox.loc.x -= overflow_x;
                 }
 
-                // Ensure that the popup starts within the window.
+                // Ensure that the popup starts within the target rect.
                 bbox.loc.x = f64::max(bbox.loc.x, target.loc.x);
 
                 // Try to position IME popup below the text input rectangle.

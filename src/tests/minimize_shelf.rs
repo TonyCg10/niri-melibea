@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use niri_config::{Action, Config};
 use niri_ipc::{Event, PositionChange};
+use smithay::backend::input::InputTime;
 use wayland_client::protocol::wl_surface::WlSurface;
 
 use super::client::ClientId;
@@ -129,7 +130,8 @@ fn the_value_follows_the_view_s_target() {
     assert_eq!(covered(&mut f, "headless-1"), Some(true));
 
     // The view animates towards the first column, but the value follows the target at once.
-    f.niri_state().do_action(Action::FocusColumnLeft, false);
+    f.niri_state()
+        .do_action(Action::FocusColumnLeft, false, InputTime::now());
     assert_eq!(covered(&mut f, "headless-1"), Some(false));
 }
 
@@ -150,6 +152,7 @@ fn a_floating_window_counts_like_a_tiled_one() {
                 y: PositionChange::SetFixed(300.),
             },
             false,
+            InputTime::now(),
         );
         covered(f, "headless-1")
     };
@@ -165,7 +168,8 @@ fn a_fullscreen_window_covers_the_strip() {
     let surface = map_window(&mut f, client);
     assert_eq!(covered(&mut f, "headless-1"), Some(false));
 
-    f.niri_state().do_action(Action::FullscreenWindow, false);
+    f.niri_state()
+        .do_action(Action::FullscreenWindow, false, InputTime::now());
     f.double_roundtrip(client);
     let window = f.client(client).window(&surface);
     let (_, configure) = window.configures_received.last().unwrap();
@@ -183,10 +187,12 @@ fn a_workspace_switch_reports_the_new_workspace_at_once() {
     map_window(&mut f, client);
     assert_eq!(covered(&mut f, "headless-1"), Some(true));
 
-    f.niri_state().do_action(Action::FocusWorkspaceDown, false);
+    f.niri_state()
+        .do_action(Action::FocusWorkspaceDown, false, InputTime::now());
     assert_eq!(covered(&mut f, "headless-1"), Some(false));
 
-    f.niri_state().do_action(Action::FocusWorkspaceUp, false);
+    f.niri_state()
+        .do_action(Action::FocusWorkspaceUp, false, InputTime::now());
     assert_eq!(covered(&mut f, "headless-1"), Some(true));
 }
 

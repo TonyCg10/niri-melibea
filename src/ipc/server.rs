@@ -20,6 +20,7 @@ use niri_ipc::{
     Action, Event, KeyboardLayouts, OutputConfigChanged, Overview, Reply, Request, Response,
     Timestamp, WindowActionResult, WindowActionStatus, WindowLayout, Workspace,
 };
+use smithay::backend::input::InputTime;
 use smithay::desktop::layer_map_for_output;
 use smithay::input::pointer::{
     CursorIcon, CursorImageStatus, Focus, GrabStartData as PointerGrabStartData,
@@ -31,6 +32,7 @@ use smithay::utils::SERIAL_COUNTER;
 use smithay::wayland::shell::wlr_layer::{KeyboardInteractivity, Layer};
 
 use crate::backend::IpcOutputMap;
+use crate::handlers::image_copy_capture::{source_mapped_id, source_output};
 use crate::input::pick_window_grab::PickWindowGrab;
 use crate::layout::workspace::WorkspaceId;
 use crate::niri::State;
@@ -562,7 +564,8 @@ impl State {
         // actions.
         self.niri.advance_animations();
         let probe = WindowActionProbe::capture(self, &ipc_action);
-        self.do_action(action, false);
+        // This action didn't come from an input, so just use the current time.
+        self.do_action(action, false, InputTime::now());
         probe.map(|probe| probe.finish(self))
     }
 }
@@ -1381,6 +1384,71 @@ impl State {
             }
         }
 
+        // Check ext-image-copy-capture casts.
+        //
+        // Unlike wlr-screencopy, a session is an explicit protocol object, so
+        // the cast lifetime is tied to it. Dead sessions are already dropped by
+        // refresh_image_copy_capture(), which runs before this. Sessions which
+        // have requested only one frame are screenshots, not casts.
+        let output_sessions = self
+            .niri
+            .image_copy_sessions
+            .iter()
+            .filter(|s| s.is_cast())
+            .map(|s| {
+                (
+                    niri_ipc::CastKind::ExtImageCopyCapture,
+                    s.session_id,
+                    s.stream_id,
+                    s.session.source(),
+                    s.credentials,
+                )
+            });
+        let cursor_sessions = self
+            .niri
+            .image_copy_cursor_sessions
+            .iter()
+            .filter(|s| s.is_cast())
+            .map(|s| {
+                (
+                    niri_ipc::CastKind::ExtImageCopyCaptureCursor,
+                    s.session_id,
+                    s.stream_id,
+                    s.session.source(),
+                    s.credentials,
+                )
+            });
+        for (kind, session_id, stream_id, source, credentials) in
+            output_sessions.chain(cursor_sessions)
+        {
+            let target = if let Some(output) = source_output(&source) {
+                niri_ipc::CastTarget::Output {
+                    name: output.name(),
+                }
+            } else if let Some(id) = source_mapped_id(&source) {
+                niri_ipc::CastTarget::Window { id: id.get() }
+            } else {
+                niri_ipc::CastTarget::Nothing {}
+            };
+
+            let stream_id = stream_id.get();
+            seen.insert(stream_id);
+
+            if !state.casts.contains_key(&stream_id) {
+                let cast = niri_ipc::Cast {
+                    session_id: session_id.get(),
+                    stream_id,
+                    kind,
+                    target,
+                    is_dynamic_target: false,
+                    is_active: true,
+                    pid: credentials.map(|creds| creds.pid),
+                    pw_node_id: None,
+                };
+                events.push(Event::CastStartedOrChanged { cast });
+            }
+        }
+
         // Check for stopped casts.
         for stream_id in state.casts.keys() {
             if !seen.contains(stream_id) {
@@ -1394,6 +1462,24 @@ impl State {
             state.apply(event.clone());
             server.send_event(event);
         }
+    }
+
+    pub fn ipc_refresh_touchpad(&mut self) {
+        let Some(server) = &self.niri.ipc_server else {
+            return;
+        };
+
+        let mut state = server.event_stream_state.borrow_mut();
+        let state = &mut state.touchpad;
+        let on = !self.niri.touchpad_disabled_by_toggle;
+
+        if state.on == on {
+            return;
+        }
+
+        let event = Event::TouchpadToggled { on };
+        state.apply(event.clone());
+        server.send_event(event);
     }
 
     pub fn ipc_config_loaded(&mut self, failed: bool) {

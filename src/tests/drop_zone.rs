@@ -532,8 +532,11 @@ fn an_anchor_action_does_not_leave_a_binding_mode() {
     )
     .unwrap();
     let mut f = fixture(config, (1920, 1080));
-    f.niri_state()
-        .do_action(niri_config::Action::EnterBindingMode("pick".into()), false);
+    f.niri_state().do_action(
+        niri_config::Action::EnterBindingMode("pick".into()),
+        false,
+        InputTime::now(),
+    );
     assert_eq!(f.niri().binding_mode.as_deref(), Some("pick"));
     f.niri_state().run_ipc_action(set_anchor("headless-1", 20.));
     assert_eq!(f.niri().binding_mode.as_deref(), Some("pick"));
