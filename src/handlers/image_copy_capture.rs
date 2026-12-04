@@ -283,7 +283,8 @@ impl ImageCopyCaptureHandler for State {
 
     fn capture_constraints(&mut self, source: &ImageCaptureSource) -> Option<BufferConstraints> {
         if let Some(id) = source_mapped_id(source) {
-            // Melibea's capture rules, judged by window rules still waiting for the next refresh.
+            // Melibea's capture rules; they must not judge by window rules still waiting for the
+            // next refresh.
             self.niri.refresh_window_rules();
             if !self.window_capture_allowed(id) {
                 return None;
