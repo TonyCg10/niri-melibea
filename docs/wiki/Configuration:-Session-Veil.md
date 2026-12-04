@@ -57,6 +57,19 @@ From 0 to 65535 milliseconds; 3000 by default.
 
 The fades use the curve `cubic-bezier(0.22, 0.25, 0, 1)`.
 
+## The lock's crossfade
+
+Taking and releasing the session lock fade instead of cutting.
+
+- **Lock.** When the lock surfaces are ready, niri captures each output and draws that picture over the lock. Over 350 ms it fades out and blurs towards the lock's own backdrop. The blur matches Celestina's lock: a Gaussian of about 1 % of the output's longest side, 19 px on a 1920×1080 output and 39 px on a 3840×2160 one.
+- **Unlock.** niri captures the lock's last frame and fades it out over the desktop in 500 ms, without blur.
+- **Never in the way.** The lock is confirmed, and covers the screen, on its first frame as before; the unlock happens at once. The captured picture holds no input: the lock's prompt, and after an unlock the desktop, take keys and clicks from the first frame of the fade.
+- **Only on the screen.** Screenshots and screencasts never see the captured picture. They show the lock, or the desktop, at once.
+- **Under the veil.** No crossfade starts while the veil is fading out, black, waiting or fading in, or while the monitors are off. `veil-out` and logind's `PrepareForSleep` end a crossfade at once, so the lock alone is on screen when the system sleeps.
+- **Reduced motion.** With `animations { off; }` both are cuts.
+
+Both fades use the curve above. `do-screen-transition` keeps its own timing: a 250 ms freeze, then a linear 500 ms fade.
+
 ## IPC actions
 
 ```sh

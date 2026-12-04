@@ -128,7 +128,10 @@ fn veil_draws_above_session_lock() {
         serve(&mut f);
     }
 
-    // Locked and clear: the lock's own background is on top.
+    // Locked and clear: once the crossfade from the desktop has run out, the lock's own
+    // background is on top.
+    advance_to(&mut f, get_monotonic_time() + ms(1000));
+    f.niri().clock.clear();
     let (color, _) = top_solid(&mut f, 1).unwrap();
     assert_ne!(color, BLACK);
 

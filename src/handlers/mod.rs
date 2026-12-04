@@ -76,7 +76,7 @@ use smithay::{
 pub use crate::handlers::xdg_shell::KdeDecorationsModeState;
 use crate::layout::workspace::WorkspaceId;
 use crate::layout::ActivateWindow;
-use crate::niri::{DndIcon, NewClient, State};
+use crate::niri::{DndIcon, LockState, NewClient, State};
 use crate::protocols::ext_workspace::{self, ExtWorkspaceHandler, ExtWorkspaceManagerState};
 use crate::protocols::foreign_toplevel::{
     self, ForeignToplevelHandler, ForeignToplevelManagerState,
@@ -90,6 +90,7 @@ use crate::protocols::virtual_pointer::{
     VirtualPointerInputBackend, VirtualPointerManagerState, VirtualPointerMotionAbsoluteEvent,
     VirtualPointerMotionEvent,
 };
+use crate::ui::screen_transition;
 use crate::utils::{output_size, send_scale_transform};
 use crate::{
     delegate_ext_workspace, delegate_foreign_toplevel, delegate_gamma_control,
@@ -467,6 +468,10 @@ impl SessionLockHandler for State {
     }
 
     fn unlock(&mut self) {
+        // The lock's last frame fades over the desktop, which takes input at once.
+        if matches!(self.niri.lock_state, LockState::Locked(_)) {
+            self.fade_session_lock(screen_transition::UNLOCK, false);
+        }
         self.niri.unlock();
         self.niri.activate_monitors(&mut self.backend);
         self.niri.notify_activity();

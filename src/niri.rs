@@ -173,7 +173,7 @@ use crate::ui::exit_confirm_dialog::{ExitConfirmDialog, ExitConfirmDialogRenderE
 use crate::ui::hotkey_overlay::HotkeyOverlay;
 use crate::ui::magnifier::{MagnifiedRenderElement, Magnifier};
 use crate::ui::mru::{MruCloseRequest, WindowMruUi, WindowMruUiRenderElement};
-use crate::ui::screen_transition::{self, ScreenTransition};
+use crate::ui::screen_transition::{self, Frozen, ScreenTransition, Timing};
 use crate::ui::screenshot_ui::{OutputScreenshot, ScreenshotUi, ScreenshotUiRenderElement};
 use crate::ui::veil::{Veil, VeilConfig, VeilPhase};
 use crate::utils::scale::{closest_representable_scale, guess_monitor_scale};
@@ -536,7 +536,7 @@ pub struct OutputState {
     pub lock_color_buffer: SolidColorBuffer,
     /// The session veil's black, drawn with the veil's alpha.
     pub veil_buffer: SolidColorBuffer,
-    screen_transition: Option<ScreenTransition>,
+    pub screen_transition: Option<ScreenTransition>,
     /// Damage tracker used for the debug damage visualization.
     pub debug_damage_tracker: OutputDamageTracker,
 }
@@ -831,6 +831,29 @@ impl State {
         self.niri.clock.clear();
         self.niri.pointer_inactivity_timer_got_reset = false;
         self.niri.notified_activity_this_iteration = false;
+    }
+
+    /// Continues to locking once every output has a lock surface, fading in from the desktop.
+    pub fn maybe_continue_to_locking(&mut self) {
+        if self.niri.lock_surfaces_ready() {
+            self.fade_session_lock(screen_transition::LOCK, true);
+        }
+        self.niri.maybe_continue_to_locking();
+    }
+
+    /// Freezes every output's picture for a fade into the session lock (`blur`: towards the lock
+    /// backdrop's blur) or out of it. Nothing under a veil, with the monitors off or with
+    /// animations off.
+    ///
+    /// The frozen picture is drawn on the screen only and holds no input; the lock or the desktop
+    /// under it is live from the first frame.
+    pub fn fade_session_lock(&mut self, timing: Timing, blur: bool) {
+        if !self.niri.lock_fade_allowed() {
+            return;
+        }
+        let niri = &mut self.niri;
+        self.backend
+            .with_primary_renderer(|renderer| niri.freeze_for_lock_fade(renderer, timing, blur));
     }
 
     // We monitor both libinput and logind: libinput is always there (including without DBus), but
@@ -4492,7 +4515,7 @@ impl Niri {
         // Next, the screen transition texture.
         {
             if let Some(transition) = &state.screen_transition {
-                push(transition.render(ctx.target).into());
+                transition.render(ctx.target, &mut |elem| push(elem.into()));
             }
         }
 
@@ -6162,6 +6185,7 @@ impl Niri {
                 .event_loop
                 .insert_source(timer, |_, _, state| {
                     trace!("lock deadline expired, continuing");
+                    state.fade_session_lock(screen_transition::LOCK, true);
                     state.niri.continue_to_locking();
                     TimeoutAction::Drop
                 })
@@ -6175,26 +6199,26 @@ impl Niri {
     }
 
     pub fn maybe_continue_to_locking(&mut self) {
+        if self.lock_surfaces_ready() {
+            trace!("lock surfaces are ready, continuing");
+            self.continue_to_locking();
+        }
+    }
+
+    /// Whether niri waits for lock surfaces and every output has one with a commit.
+    pub fn lock_surfaces_ready(&self) -> bool {
         if !matches!(self.lock_state, LockState::WaitingForSurfaces { .. }) {
             // Not waiting.
-            return;
+            return false;
         }
 
         // Check if there are any outputs whose lock surfaces had not had a commit yet.
-        for state in self.output_state.values() {
-            let Some(surface) = &state.lock_surface else {
-                // Surface not created yet.
-                return;
-            };
-
-            if !is_mapped(surface.wl_surface()) {
-                return;
-            }
-        }
-
-        // All good.
-        trace!("lock surfaces are ready, continuing");
-        self.continue_to_locking();
+        self.output_state.values().all(|state| {
+            state
+                .lock_surface
+                .as_ref()
+                .is_some_and(|surface| is_mapped(surface.wl_surface()))
+        })
     }
 
     fn continue_to_locking(&mut self) {
@@ -6541,6 +6565,7 @@ impl Niri {
     /// `VeilOut`: fade every output to black and keep it black.
     pub fn veil_out(&mut self) {
         self.veil.fade_out(self.clock.now_unadjusted());
+        self.end_screen_transitions();
         self.veil_changed();
     }
 
@@ -6558,6 +6583,7 @@ impl Niri {
     /// logind's `PrepareForSleep(true)`: fade out, unless a fade or black is already there.
     pub fn veil_sleep(&mut self) {
         self.veil.sleep(self.clock.now_unadjusted());
+        self.end_screen_transitions();
         self.veil_changed();
     }
 
@@ -6595,6 +6621,100 @@ impl Niri {
         self.advance_veil();
         self.queue_redraw_all();
         self.schedule_veil_timer();
+    }
+
+    /// A fade to black ends every frozen picture at once: under the veil, what sleeps is the
+    /// live screen (the lock, when one is taken), never a captured desktop.
+    fn end_screen_transitions(&mut self) {
+        for state in self.output_state.values_mut() {
+            state.screen_transition = None;
+        }
+    }
+
+    /// The lock's fades show only on lit outputs, over a clear veil, with animations on.
+    fn lock_fade_allowed(&self) -> bool {
+        self.monitors_active
+            && matches!(self.veil.phase(), VeilPhase::Clear)
+            && !self.config.borrow().animations.off
+            && !self.output_state.is_empty()
+    }
+
+    /// Renders each output for the screen only, without the veil, and starts a fade from it.
+    fn freeze_for_lock_fade(&mut self, renderer: &mut GlesRenderer, timing: Timing, blur: bool) {
+        let _span = tracy_client::span!("Niri::freeze_for_lock_fade");
+
+        self.update_render_elements(None);
+        self.veil_hidden.set(true);
+
+        let outputs: Vec<Output> = self.output_state.keys().cloned().collect();
+        let mut frozen = Vec::with_capacity(outputs.len());
+        for output in outputs {
+            let size = output.current_mode().unwrap().size;
+            let transform = output.current_transform();
+            let scale = Scale::from(output.current_scale().fractional_scale());
+
+            let ctx = RenderCtx {
+                renderer,
+                target: RenderTarget::Output,
+                xray: None,
+            };
+            let elements = self.render_to_vec(ctx, &output, false);
+            let res = render_to_texture(
+                renderer,
+                size,
+                scale,
+                transform,
+                Fourcc::Abgr8888,
+                elements.iter().rev(),
+            );
+            let texture = match res {
+                Ok((texture, _)) => texture,
+                Err(err) => {
+                    warn!("error rendering output {}: {err:?}", output.name());
+                    continue;
+                }
+            };
+
+            let blurred = blur
+                .then(|| {
+                    let sigma = screen_transition::lock_backdrop_sigma(size);
+                    let options = screen_transition::blur_options(sigma);
+                    match screen_transition::blur_texture(renderer, &texture, options) {
+                        Ok(blurred) => blurred.map(|blurred| (blurred, sigma)),
+                        Err(err) => {
+                            warn!("error blurring output {}: {err:?}", output.name());
+                            None
+                        }
+                    }
+                })
+                .flatten()
+                .map(|(blurred, sigma)| {
+                    let buffer = TextureBuffer::from_texture(
+                        renderer,
+                        blurred,
+                        scale,
+                        transform,
+                        Vec::new(),
+                    );
+                    (buffer, sigma)
+                });
+            let sharp = TextureBuffer::from_texture(
+                renderer,
+                texture,
+                scale,
+                transform,
+                Vec::new(), // We want windows below to get frame callbacks.
+            );
+            frozen.push((output, Frozen::ScreenOnly { sharp, blurred }));
+        }
+
+        self.veil_hidden.set(false);
+
+        for (output, from) in frozen {
+            let state = self.output_state.get_mut(&output).unwrap();
+            state.screen_transition = Some(ScreenTransition::new(from, timing, self.clock.clone()));
+        }
+        self.queue_redraw_all();
     }
 
     fn advance_veil(&mut self) {
@@ -6708,11 +6828,15 @@ impl Niri {
             Duration::from_millis(u64::from(d))
         });
 
+        let timing = Timing {
+            delay,
+            ..screen_transition::SCREEN
+        };
         for (output, from_texture) in textures {
             let state = self.output_state.get_mut(&output).unwrap();
             state.screen_transition = Some(ScreenTransition::new(
-                from_texture,
-                delay,
+                Frozen::EveryTarget(from_texture),
+                timing,
                 self.clock.clone(),
             ));
         }

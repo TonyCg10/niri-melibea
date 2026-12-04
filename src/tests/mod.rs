@@ -9,6 +9,7 @@ mod drop_zone;
 mod floating;
 mod fullscreen;
 mod layer_shell;
+mod lock_transition;
 mod minimize_shelf;
 mod remove_output;
 mod secondary;

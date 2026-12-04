@@ -248,6 +248,13 @@ impl Client {
         self.connection.flush().unwrap();
     }
 
+    /// Unlocks the session this client locked.
+    pub fn unlock_session(&mut self) {
+        let lock = self.state.session_lock.take().unwrap();
+        lock.unlock_and_destroy();
+        self.connection.flush().unwrap();
+    }
+
     pub fn output(&mut self, name: &str) -> WlOutput {
         self.state
             .outputs

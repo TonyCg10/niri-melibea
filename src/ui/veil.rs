@@ -11,7 +11,7 @@ use std::time::Duration;
 use crate::animation::Curve;
 
 /// `curveStandard` from Celestina's tokens.
-const CURVE_STANDARD: (f64, f64, f64, f64) = (0.22, 0.25, 0.0, 1.0);
+pub const CURVE_STANDARD: (f64, f64, f64, f64) = (0.22, 0.25, 0.0, 1.0);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VeilConfig {
