@@ -8,6 +8,7 @@ use smithay::wayland::shell::xdg::{ShellClient, ToplevelSurface};
 use smithay::wayland::shell::PingError;
 
 use crate::niri::State;
+use crate::utils::get_monotonic_time;
 
 /// How often the focused client is pinged.
 pub const PING_INTERVAL: Duration = Duration::from_secs(2);
@@ -100,12 +101,11 @@ pub fn is_unresponsive(toplevel: &ToplevelSurface) -> bool {
     with_state(&toplevel.client(), |state| state.is_unresponsive()).unwrap_or(false)
 }
 
-/// Asks the toplevel to close and pings its client, whether or not a ping is due.
-///
-/// A client that ignores the close request then shows up as unresponsive.
-pub fn request_close(toplevel: &ToplevelSurface, now: Duration) {
+/// Asks the toplevel to close and pings its client, whether or not a ping is due, so a hung
+/// client that cannot close shows up as unresponsive even when it is not focused.
+pub fn request_close(toplevel: &ToplevelSurface) {
     toplevel.send_close();
-    ping(&toplevel.client(), now);
+    ping(&toplevel.client(), get_monotonic_time());
 }
 
 impl State {
