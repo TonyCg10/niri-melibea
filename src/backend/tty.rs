@@ -1883,7 +1883,9 @@ impl Tty {
 
         // Mark the last frame as submitted. Its flip completing is the veil's ready signal.
         let flipped = surface.compositor.frame_submitted();
-        let flipped_ok = flipped.is_ok();
+        // Only a frame of ours counts: `Ok(None)` is a vblank with no frame pending (a stray one
+        // after a resume or a power on), and an error leaves it unclear what was shown.
+        let flipped_ok = matches!(flipped, Ok(Some(_)));
         match flipped {
             Ok(Some((mut feedback, target_presentation_time))) => {
                 let refresh = match refresh_interval {
