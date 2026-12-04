@@ -182,14 +182,16 @@ impl Veil {
         self.last_ready = None;
     }
 
-    /// An output completed a page flip.
-    pub fn output_ready(&mut self, name: &str, now: Duration) {
+    /// An output completed a page flip. Returns whether it became ready just now.
+    pub fn output_ready(&mut self, name: &str, now: Duration) -> bool {
         if let VeilPhase::Waiting { ready, .. } = &mut self.phase {
             if !ready.contains(name) {
                 ready.insert(name.to_owned());
                 self.last_ready = Some(now);
+                return true;
             }
         }
+        false
     }
 
     /// An output went away: a flip it made no longer counts if one by the same name comes back.

@@ -13,6 +13,14 @@ pub struct Server {
 
 impl Server {
     pub fn new(config: Config) -> Self {
+        let mut server = Self::with_startup_veil(config);
+        // Tests start on a clear screen; the veil's own tests black it out when they need it.
+        server.state.niri.veil.clear();
+        server
+    }
+
+    /// A server whose session veil is still in its startup wait, as a real start leaves it.
+    pub fn with_startup_veil(config: Config) -> Self {
         let event_loop = EventLoop::try_new().unwrap();
         let handle = event_loop.handle();
         let display = Display::new().unwrap();
@@ -26,10 +34,6 @@ impl Server {
             false,
         )
         .unwrap();
-
-        // Tests start on a clear screen; the veil's own tests black it out when they need it.
-        let mut state = state;
-        state.niri.veil.clear();
 
         Self { event_loop, state }
     }

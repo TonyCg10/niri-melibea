@@ -419,7 +419,10 @@ pub struct Niri {
     /// The session veil: one black layer over every output, above the lock.
     pub veil: Veil,
     /// Timer for the veil's next deadline (a cap, a timeout, a margin).
-    veil_timer: Option<RegistrationToken>,
+    pub veil_timer: Option<RegistrationToken>,
+    /// Set while capturing the screen for `do_screen_transition`: that picture must not carry
+    /// the veil, which keeps drawing on top of it.
+    veil_hidden: Cell<bool>,
 
     // State that we last sent to the logind LockedHint.
     pub locked_hint: Option<bool>,
@@ -2709,6 +2712,7 @@ impl Niri {
 
             veil,
             veil_timer: None,
+            veil_hidden: Cell::new(false),
 
             screenshot_ui,
             config_error_notification,
@@ -2746,6 +2750,8 @@ impl Niri {
         };
 
         niri.reset_pointer_inactivity_timer();
+        // The startup veil's caps hold even if no output ever flips.
+        niri.schedule_veil_timer();
 
         niri
     }
@@ -3025,6 +3031,11 @@ impl Niri {
         self.global_space.unmap_output(output);
         self.reposition_outputs(None);
         self.gamma_control_manager_state.output_removed(output);
+
+        // The veil no longer waits for it; its deadline may have moved.
+        self.veil.output_removed(&output.name());
+        self.advance_veil();
+        self.schedule_veil_timer();
 
         let state = self.output_state.remove(output).unwrap();
 
@@ -4461,7 +4472,7 @@ impl Niri {
 
         // The session veil covers everything, the lock and the pointer included.
         let veil_alpha = self.veil.alpha(self.clock.now_unadjusted());
-        if veil_alpha > 0. {
+        if veil_alpha > 0. && !self.veil_hidden.get() {
             push(
                 SolidColorRenderElement::from_buffer(
                     &state.veil_buffer,
@@ -6569,8 +6580,13 @@ impl Niri {
         if !matches!(self.veil.phase(), VeilPhase::Waiting { .. }) {
             return;
         }
-        self.veil
-            .output_ready(&output.name(), self.clock.now_unadjusted());
+        // Only the first flip after the wake moves the deadline.
+        if !self
+            .veil
+            .output_ready(&output.name(), self.clock.now_unadjusted())
+        {
+            return;
+        }
         self.advance_veil();
         self.schedule_veil_timer();
     }
@@ -6582,6 +6598,9 @@ impl Niri {
     }
 
     fn advance_veil(&mut self) {
+        if matches!(self.veil.phase(), VeilPhase::Clear) {
+            return;
+        }
         let outputs = self.veil_outputs();
         let before = mem::discriminant(self.veil.phase());
         // While a fade runs, the outputs keep redrawing through `unfinished_animations_remain`;
@@ -6595,7 +6614,7 @@ impl Niri {
 
     /// Arms a timer for the veil's next deadline, so a cap or a timeout fires even when nothing
     /// redraws (monitors off, a static black screen).
-    fn schedule_veil_timer(&mut self) {
+    pub fn schedule_veil_timer(&mut self) {
         if let Some(token) = self.veil_timer.take() {
             self.event_loop.remove(token);
         }
@@ -6622,6 +6641,8 @@ impl Niri {
         let _span = tracy_client::span!("Niri::do_screen_transition");
 
         self.update_render_elements(None);
+
+        self.veil_hidden.set(true);
 
         let textures: Vec<_> = self
             .output_state
@@ -6680,6 +6701,8 @@ impl Niri {
                 Some((output, textures))
             })
             .collect();
+
+        self.veil_hidden.set(false);
 
         let delay = delay_ms.map_or(screen_transition::DELAY, |d| {
             Duration::from_millis(u64::from(d))

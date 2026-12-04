@@ -418,3 +418,104 @@ fn reload_applies_the_veil_block() {
     assert_eq!(f.niri().veil.phase(), &VeilPhase::Clear);
     assert!(!f.niri().veil.config().enabled);
 }
+
+// Startup and the veil's own timer.
+
+/// Lets niri's event loop sleep until one of its sources fires, without the refresh that would
+/// advance the veil on its own, until `done` holds or `limit` of real time has passed. Only a
+/// timer can move the veil here. niri's one-second fallback timer starts with the fixture, so a
+/// limit well under a second shows the veil's own timer at work.
+fn wait_for_timers(
+    f: &mut Fixture,
+    limit: Duration,
+    mut done: impl FnMut(&mut Fixture) -> bool,
+) -> bool {
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        if done(f) {
+            return true;
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        let server = &mut f.state.server;
+        server
+            .event_loop
+            .dispatch(Some(left), &mut server.state)
+            .unwrap();
+    }
+}
+
+#[test]
+fn startup_veil_waits_for_outputs_and_the_shell() {
+    let mut f = Fixture::with_startup_veil(Config::default());
+    f.add_output(1, (1920, 1080));
+    assert!(f.niri().veil.is_startup_wait());
+    assert!(f.niri().veil_timer.is_some(), "no timer armed at startup");
+
+    serve(&mut f);
+    let now = get_monotonic_time();
+    advance_to(&mut f, now + ms(400));
+    // The output flipped and the margin passed, but the shell has not spoken.
+    assert!(f.niri().veil.is_startup_wait());
+
+    set_time(f.niri(), now + ms(500));
+    run(&mut f, Action::VeilIn {});
+    assert!(matches!(f.niri().veil.phase(), VeilPhase::FadingIn { .. }));
+}
+
+#[test]
+fn veil_timer_lifts_startup_without_any_flip() {
+    // No output ever flips: only the veil's own timer can end the wait before niri's one-second
+    // fallback.
+    let config = Config::parse_mem("veil { wait-timeout-ms 50; }").unwrap();
+    let mut f = Fixture::with_startup_veil(config);
+    let lifted = wait_for_timers(&mut f, ms(600), |f| {
+        !matches!(f.niri().veil.phase(), VeilPhase::Waiting { .. })
+    });
+    assert!(lifted, "the startup wait did not end on its timer");
+}
+
+#[test]
+fn veil_timer_lifts_black_at_its_cap() {
+    let config = Config::parse_mem("veil { black-cap-ms 50; }\nanimations { off; }").unwrap();
+    let mut f = Fixture::with_config(config);
+    f.add_output(1, (1920, 1080));
+    run(&mut f, Action::VeilOut {});
+    assert!(matches!(f.niri().veil.phase(), VeilPhase::Black { .. }));
+    assert!(f.niri().veil_timer.is_some());
+    let lifted = wait_for_timers(&mut f, ms(600), |f| {
+        f.niri().veil.phase() == &VeilPhase::Clear
+    });
+    assert!(lifted, "black outlived its cap");
+}
+
+#[test]
+fn removing_an_output_rearms_the_timer() {
+    let (mut f, _) = fixture();
+    black(&mut f);
+    let now = get_monotonic_time();
+    set_time(f.niri(), now);
+    f.niri().veil_wake();
+    let first = f.niri_output(1);
+    f.niri().veil_output_ready(&first);
+    // Waiting for output 2: the deadline is the 6 s timeout.
+    assert_eq!(
+        f.niri()
+            .veil
+            .next_deadline(&["headless-1".into(), "headless-2".into()]),
+        Some(now + ms(6000))
+    );
+
+    let second = f.niri_output(2);
+    f.niri().remove_output(&second);
+    // Now only the margin after output 1 is left, and the timer knows it.
+    let lifted = wait_for_timers(&mut f, ms(600), |f| {
+        matches!(
+            f.niri().veil.phase(),
+            VeilPhase::FadingIn { .. } | VeilPhase::Clear
+        )
+    });
+    assert!(lifted, "the veil kept waiting for a removed output");
+}
