@@ -175,6 +175,7 @@ use crate::ui::magnifier::{MagnifiedRenderElement, Magnifier};
 use crate::ui::mru::{MruCloseRequest, WindowMruUi, WindowMruUiRenderElement};
 use crate::ui::screen_transition::{self, ScreenTransition};
 use crate::ui::screenshot_ui::{OutputScreenshot, ScreenshotUi, ScreenshotUiRenderElement};
+use crate::ui::veil::{Veil, VeilConfig, VeilPhase};
 use crate::utils::scale::{closest_representable_scale, guess_monitor_scale};
 use crate::utils::spawning::{CHILD_DISPLAY, CHILD_ENV};
 use crate::utils::vblank_throttle::VBlankThrottle;
@@ -189,6 +190,12 @@ use crate::window::mapped::MappedId;
 use crate::window::{InitialConfigureState, Mapped, ResolvedWindowRules, Unmapped, WindowRef};
 
 const CLEAR_COLOR_LOCKED: [f32; 4] = [0.3, 0.1, 0.1, 1.];
+const VEIL_COLOR: [f32; 4] = [0., 0., 0., 1.];
+
+/// The veil's settings: its config block, with both fades cut when animations are off.
+fn veil_config(config: &Config) -> VeilConfig {
+    VeilConfig::default().with_reduced_motion(config.animations.off)
+}
 
 // We'll try to send frame callbacks at least once a second. We'll make a timer that fires once a
 // second, so with the worst timing the maximum interval between two frame callbacks for a surface
@@ -399,6 +406,11 @@ pub struct Niri {
 
     pub lock_state: LockState,
 
+    /// The session veil: one black layer over every output, above the lock.
+    pub veil: Veil,
+    /// Timer for the veil's next deadline (a cap, a timeout, a margin).
+    veil_timer: Option<RegistrationToken>,
+
     // State that we last sent to the logind LockedHint.
     pub locked_hint: Option<bool>,
 
@@ -509,6 +521,8 @@ pub struct OutputState {
     pub lock_render_state: LockRenderState,
     pub lock_surface: Option<LockSurface>,
     pub lock_color_buffer: SolidColorBuffer,
+    /// The session veil's black, drawn with the veil's alpha.
+    pub veil_buffer: SolidColorBuffer,
     screen_transition: Option<ScreenTransition>,
     /// Damage tracker used for the debug damage visualization.
     pub debug_damage_tracker: OutputDamageTracker,
@@ -2305,6 +2319,8 @@ impl Niri {
         animation_clock.set_rate(rate);
         animation_clock.set_complete_instantly(config_.animations.off);
 
+        let veil = Veil::new(veil_config(&config_), get_monotonic_time());
+
         let layout = Layout::new(animation_clock.clone(), &config_);
 
         let (blocker_cleared_tx, blocker_cleared_rx) = mpsc::channel();
@@ -2666,6 +2682,9 @@ impl Niri {
             lock_state: LockState::Unlocked,
             locked_hint: None,
 
+            veil,
+            veil_timer: None,
+
             screenshot_ui,
             config_error_notification,
             binding_mode_indicator,
@@ -2947,6 +2966,7 @@ impl Niri {
             lock_render_state,
             lock_surface: None,
             lock_color_buffer: SolidColorBuffer::new(size, CLEAR_COLOR_LOCKED),
+            veil_buffer: SolidColorBuffer::new(size, VEIL_COLOR),
             screen_transition: None,
             debug_damage_tracker: OutputDamageTracker::from_output(&output),
         };
@@ -3070,6 +3090,7 @@ impl Niri {
             state.backdrop_buffer.resize(output_size);
 
             state.lock_color_buffer.resize(output_size);
+            state.veil_buffer.resize(output_size);
             if let Some(lock_surface) = &state.lock_surface {
                 configure_lock_surface(lock_surface, output);
             }
@@ -4144,6 +4165,7 @@ impl Niri {
         self.exit_confirm_dialog.advance_animations();
         self.screenshot_ui.advance_animations();
         self.window_mru_ui.advance_animations();
+        self.advance_veil();
 
         for state in self.output_state.values_mut() {
             if let Some(transition) = &mut state.screen_transition {
@@ -4410,6 +4432,20 @@ impl Niri {
         } else {
             push
         };
+
+        // The session veil covers everything, the lock and the pointer included.
+        let veil_alpha = self.veil.alpha(self.clock.now_unadjusted());
+        if veil_alpha > 0. {
+            push(
+                SolidColorRenderElement::from_buffer(
+                    &state.veil_buffer,
+                    (0., 0.),
+                    veil_alpha,
+                    Kind::Unspecified,
+                )
+                .into(),
+            );
+        }
 
         // The pointer goes on the top.
         if include_pointer && self.pointer_visibility.is_visible() {
@@ -4813,6 +4849,7 @@ impl Niri {
             state.unfinished_animations_remain |= self.screenshot_ui.are_animations_ongoing();
             state.unfinished_animations_remain |= self.window_mru_ui.are_animations_ongoing();
             state.unfinished_animations_remain |= state.screen_transition.is_some();
+            state.unfinished_animations_remain |= self.veil.is_animating();
 
             // Also keep redrawing if the current cursor is animated.
             state.unfinished_animations_remain |= self
@@ -6457,6 +6494,95 @@ impl Niri {
                 self.layer_shell_on_demand_focus = Some(layer.clone());
             }
         }
+    }
+
+    /// Names of the outputs the veil waits for: every enabled output.
+    fn veil_outputs(&self) -> Vec<String> {
+        self.global_space.outputs().map(|o| o.name()).collect()
+    }
+
+    /// `VeilOut`: fade every output to black and keep it black.
+    pub fn veil_out(&mut self) {
+        self.veil.fade_out(self.clock.now_unadjusted());
+        self.veil_changed();
+    }
+
+    /// `VeilIn`: fade in now, or, during the startup wait, the shell's word that it is ready.
+    pub fn veil_in(&mut self) {
+        let now = self.clock.now_unadjusted();
+        if self.veil.is_startup_wait() {
+            self.veil.shell_ready(now);
+        } else {
+            self.veil.fade_in_now(now);
+        }
+        self.veil_changed();
+    }
+
+    /// A wake (resume, session activation, monitors on): hold black until every output flips.
+    pub fn veil_wake(&mut self) {
+        if !self.veil.config().enabled {
+            return;
+        }
+        self.veil.wake(self.clock.now_unadjusted());
+        // A fresh buffer damages every output, so even a static one flips: that flip is the
+        // ready signal, and it also shows a dead CRTC to the flip recovery.
+        for (output, state) in &mut self.output_state {
+            state.veil_buffer = SolidColorBuffer::new(output_size(output), VEIL_COLOR);
+        }
+        self.veil_changed();
+    }
+
+    /// An output completed a page flip.
+    pub fn veil_output_ready(&mut self, output: &Output) {
+        if !matches!(self.veil.phase(), VeilPhase::Waiting { .. }) {
+            return;
+        }
+        self.veil
+            .output_ready(&output.name(), self.clock.now_unadjusted());
+        self.advance_veil();
+        self.schedule_veil_timer();
+    }
+
+    fn veil_changed(&mut self) {
+        self.advance_veil();
+        self.queue_redraw_all();
+        self.schedule_veil_timer();
+    }
+
+    fn advance_veil(&mut self) {
+        let outputs = self.veil_outputs();
+        let before = mem::discriminant(self.veil.phase());
+        if self.veil.advance(self.clock.now_unadjusted(), &outputs) {
+            self.queue_redraw_all();
+        }
+        if before != mem::discriminant(self.veil.phase()) {
+            self.schedule_veil_timer();
+        }
+    }
+
+    /// Arms a timer for the veil's next deadline, so a cap or a timeout fires even when nothing
+    /// redraws (monitors off, a static black screen).
+    fn schedule_veil_timer(&mut self) {
+        if let Some(token) = self.veil_timer.take() {
+            self.event_loop.remove(token);
+        }
+        let Some(deadline) = self.veil.next_deadline(&self.veil_outputs()) else {
+            return;
+        };
+        let delay = deadline.saturating_sub(get_monotonic_time());
+        let timer = Timer::from_duration(delay);
+        let token = self
+            .event_loop
+            .insert_source(timer, |_, _, state| {
+                state.niri.veil_timer = None;
+                // Let the clock fetch the time afresh.
+                state.niri.clock.clear();
+                state.niri.advance_veil();
+                state.niri.schedule_veil_timer();
+                TimeoutAction::Drop
+            })
+            .unwrap();
+        self.veil_timer = Some(token);
     }
 
     pub fn do_screen_transition(&mut self, renderer: &mut GlesRenderer, delay_ms: Option<u16>) {

@@ -14,5 +14,6 @@ mod remove_output;
 mod secondary;
 mod suspend;
 mod transactions;
+mod veil;
 mod window_capture;
 mod window_opening;

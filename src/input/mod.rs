@@ -918,13 +918,16 @@ impl State {
                 // The mode actions own the mode themselves; exiting underneath them would
                 // undo an `enter-binding-mode` the moment it ran.
                 //
-                // The anchor actions are the shell's bookkeeping, not an answer to the mode.
+                // The anchor and veil actions are the shell's bookkeeping, not an answer to the
+                // mode.
                 !matches!(
                     action,
                     Action::EnterBindingMode(_)
                         | Action::ExitBindingMode
                         | Action::SetMinimizeDropAnchor(_)
                         | Action::ClearMinimizeDropAnchor(_)
+                        | Action::VeilOut
+                        | Action::VeilIn
                 )
             })
             .and_then(|name| {
@@ -946,10 +949,13 @@ impl State {
             return;
         }
 
-        // The anchor actions are bookkeeping and must not end a touch move in progress.
+        // The anchor and veil actions are bookkeeping and must not end a touch move in progress.
         let is_bookkeeping = matches!(
             action,
-            Action::SetMinimizeDropAnchor(_) | Action::ClearMinimizeDropAnchor(_)
+            Action::SetMinimizeDropAnchor(_)
+                | Action::ClearMinimizeDropAnchor(_)
+                | Action::VeilOut
+                | Action::VeilIn
         );
         if !is_bookkeeping {
             if let Some(touch) = self.niri.seat.get_touch() {
@@ -1164,6 +1170,8 @@ impl State {
             Action::MinimizeWindowWithTransition(id, transition) => {
                 self.act_minimize(id, Some(&transition));
             }
+            Action::VeilOut => self.niri.veil_out(),
+            Action::VeilIn => self.niri.veil_in(),
             Action::SetMinimizeDropAnchor(anchor) => {
                 self.niri.layout.set_minimize_drop_anchor(&anchor);
             }
@@ -4979,6 +4987,8 @@ fn allowed_when_locked(action: &Action) -> bool {
             | Action::Suspend
             | Action::PowerOffMonitors
             | Action::PowerOnMonitors
+            | Action::VeilOut
+            | Action::VeilIn
             | Action::SwitchLayout(_)
             | Action::ToggleKeyboardShortcutsInhibit
     )
@@ -4992,6 +5002,8 @@ fn allowed_during_screenshot(action: &Action) -> bool {
             | Action::Suspend
             | Action::PowerOffMonitors
             | Action::PowerOnMonitors
+            | Action::VeilOut
+            | Action::VeilIn
             // The screenshot UI can handle these.
             | Action::MoveColumnLeft
             | Action::MoveColumnLeftOrToMonitorLeft

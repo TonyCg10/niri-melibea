@@ -27,6 +27,10 @@ impl Server {
         )
         .unwrap();
 
+        // Tests start on a clear screen; the veil's own tests black it out when they need it.
+        let mut state = state;
+        state.niri.veil.clear();
+
         Self { event_loop, state }
     }
 

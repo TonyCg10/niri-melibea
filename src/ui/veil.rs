@@ -120,9 +120,14 @@ impl Veil {
     pub fn set_config(&mut self, config: VeilConfig) {
         self.config = config;
         if !config.enabled {
-            self.phase = VeilPhase::Clear;
-            self.last_ready = None;
+            self.clear();
         }
+    }
+
+    /// Drops the veil at once, with no fade.
+    pub fn clear(&mut self) {
+        self.phase = VeilPhase::Clear;
+        self.last_ready = None;
     }
 
     /// `VeilOut`: fade to black and stay. Black and fading out stay as they are.

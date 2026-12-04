@@ -10,6 +10,8 @@ use std::time::Duration;
 use calloop::EventLoop;
 use calloop_wayland_source::WaylandSource;
 use single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
+use smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_manager_v1::ExtSessionLockManagerV1;
+use smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_v1::ExtSessionLockV1;
 use smithay::reexports::wayland_protocols::wp::single_pixel_buffer;
 use smithay::reexports::wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use smithay::reexports::wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
@@ -55,6 +57,9 @@ pub struct State {
     pub layer_shell: Option<ZwlrLayerShellV1>,
     pub spbm: Option<WpSinglePixelBufferManagerV1>,
     pub viewporter: Option<WpViewporter>,
+    pub session_lock_manager: Option<ExtSessionLockManagerV1>,
+    /// The client's session lock, once asked for.
+    pub session_lock: Option<ExtSessionLockV1>,
 
     pub windows: Vec<Window>,
     pub layers: Vec<LayerSurface>,
@@ -181,6 +186,8 @@ impl Client {
             layer_shell: None,
             spbm: None,
             viewporter: None,
+            session_lock_manager: None,
+            session_lock: None,
             windows: Vec::new(),
             layers: Vec::new(),
         };
@@ -231,6 +238,14 @@ impl Client {
 
     pub fn layer(&mut self, surface: &WlSurface) -> &mut LayerSurface {
         self.state.layer(surface)
+    }
+
+    /// Asks niri to lock the session, with no lock surfaces.
+    pub fn lock_session(&mut self) {
+        let manager = self.state.session_lock_manager.as_ref().unwrap();
+        let lock = manager.lock(&self.qh, ());
+        self.state.session_lock = Some(lock);
+        self.connection.flush().unwrap();
     }
 
     pub fn output(&mut self, name: &str) -> WlOutput {
@@ -522,6 +537,9 @@ impl Dispatch<WlRegistry, ()> for State {
                 } else if interface == WpViewporter::interface().name {
                     let version = min(version, WpViewporter::interface().version);
                     state.viewporter = Some(registry.bind(name, version, qh, ()));
+                } else if interface == ExtSessionLockManagerV1::interface().name {
+                    let version = min(version, ExtSessionLockManagerV1::interface().version);
+                    state.session_lock_manager = Some(registry.bind(name, version, qh, ()));
                 } else if interface == WlOutput::interface().name {
                     let version = min(version, WlOutput::interface().version);
                     let output = registry.bind(name, version, qh, ());
@@ -779,3 +797,7 @@ impl Dispatch<WpViewport, ()> for State {
         unreachable!()
     }
 }
+
+// Shared with the window capture tests, which bind the manager on their own registry.
+wayland_client::delegate_noop!(State: ExtSessionLockManagerV1);
+wayland_client::delegate_noop!(State: ignore ExtSessionLockV1);
