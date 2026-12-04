@@ -528,3 +528,73 @@ fn removing_an_output_rearms_the_timer() {
     });
     assert!(lifted, "the veil kept waiting for a removed output");
 }
+
+/// One output stays dark (it renders nothing, as a TTY output on an inactive device) through a
+/// suspend with the veil up. On resume the veil lifts over the lit output, the dark one is never
+/// drawn, and no estimated-vblank timer left from the dark frames fires into a later frame.
+#[cfg(feature = "dbus")]
+#[test]
+fn the_veil_lifts_on_wake_with_an_inactive_output() {
+    use crate::dbus::freedesktop_login1::Login1ToNiri;
+
+    let config = Config::parse_mem("veil { wait-timeout-ms 100; }\nanimations { off; }").unwrap();
+    let mut f = Fixture::with_config(config);
+    f.niri_state().backend.headless().add_renderer().unwrap();
+    f.add_output(1, (1920, 1080));
+    f.add_output(2, (1280, 720));
+    serve(&mut f);
+
+    let second = f.niri_output(2);
+    f.niri_state()
+        .backend
+        .headless()
+        .inactive_outputs
+        .insert(second.name());
+
+    // Suspend with the veil up; both outputs are asked to redraw the black.
+    run(&mut f, Action::VeilOut {});
+    assert!(matches!(f.niri().veil.phase(), VeilPhase::Black { .. }));
+    f.niri_state()
+        .on_login1_msg(Login1ToNiri::PrepareForSleep(true));
+    serve(&mut f);
+
+    set_time(f.niri(), get_monotonic_time());
+    f.niri_state()
+        .on_login1_msg(Login1ToNiri::PrepareForSleep(false));
+    assert!(ready_names(&mut f).is_empty(), "ready before any frame");
+    serve(&mut f);
+    // Only the lit output drew a frame.
+    assert_eq!(ready_names(&mut f), ["headless-1"]);
+
+    // The wait times out on the veil's own timer and the veil clears.
+    let lifted = wait_for_timers(&mut f, ms(600), |f| {
+        f.niri().veil.phase() == &VeilPhase::Clear
+    });
+    assert!(lifted, "the veil stayed up with an output dark");
+    serve(&mut f);
+
+    // The dark output powers back on and draws one frame; nothing queued while it was dark fires
+    // after that frame.
+    f.niri_state()
+        .backend
+        .headless()
+        .inactive_outputs
+        .remove(&second.name());
+    f.niri().queue_redraw(&second);
+    serve(&mut f);
+    assert!(matches!(
+        f.niri().output_state[&second].redraw_state,
+        RedrawState::Idle
+    ));
+    let sequence = f.niri().output_state[&second].frame_callback_sequence;
+    wait_for_timers(&mut f, ms(100), |_| false);
+    assert_eq!(
+        f.niri().output_state[&second].frame_callback_sequence,
+        sequence,
+        "a stale estimated-vblank timer fired after the frame"
+    );
+    assert!(matches!(
+        f.niri().output_state[&second].redraw_state,
+        RedrawState::Idle
+    ));
+}

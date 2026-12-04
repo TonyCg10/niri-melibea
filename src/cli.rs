@@ -148,15 +148,29 @@ mod tests {
     use super::*;
 
     fn parse(args: &[&str]) -> Action {
-        let cli = Cli::try_parse_from(["niri", "msg", "action"].iter().chain(args)).unwrap();
-        let Some(Sub::Msg {
-            msg: Msg::Action { action },
-            ..
-        }) = cli.subcommand
-        else {
-            panic!("not an action");
-        };
-        action
+        let args: Vec<String> = ["niri", "msg", "action"]
+            .iter()
+            .chain(args)
+            .map(|arg| arg.to_string())
+            .collect();
+        // In a debug build clap needs more stack for `niri msg action` than a test thread's
+        // 2 MiB; parse on a thread with the 8 MiB a main thread gets.
+        std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn(move || {
+                let cli = Cli::try_parse_from(args).unwrap();
+                let Some(Sub::Msg {
+                    msg: Msg::Action { action },
+                    ..
+                }) = cli.subcommand
+                else {
+                    panic!("not an action");
+                };
+                action
+            })
+            .unwrap()
+            .join()
+            .unwrap()
     }
 
     #[test]

@@ -27,6 +27,9 @@ use crate::utils::{get_monotonic_time, logical_output};
 pub struct Headless {
     renderer: Option<GlesRenderer>,
     ipc_outputs: Arc<Mutex<IpcOutputMap>>,
+    /// Outputs that render nothing, like a TTY output on an inactive device (for tests).
+    #[cfg(test)]
+    pub inactive_outputs: std::collections::HashSet<String>,
 }
 
 impl Headless {
@@ -34,6 +37,8 @@ impl Headless {
         Self {
             renderer: None,
             ipc_outputs: Default::default(),
+            #[cfg(test)]
+            inactive_outputs: Default::default(),
         }
     }
 
@@ -133,6 +138,11 @@ impl Headless {
     }
 
     pub fn render(&mut self, niri: &mut Niri, output: &Output) -> RenderResult {
+        #[cfg(test)]
+        if self.inactive_outputs.contains(&output.name()) {
+            return RenderResult::Skipped;
+        }
+
         let states = RenderElementStates::default();
         let mut presentation_feedbacks = niri.take_presentation_feedbacks(output, &states);
         presentation_feedbacks.presented::<_, smithay::utils::Monotonic>(
@@ -148,7 +158,9 @@ impl Headless {
             RedrawState::Queued => (),
             RedrawState::WaitingForVBlank { .. } => unreachable!(),
             RedrawState::WaitingForEstimatedVBlank(_) => unreachable!(),
-            RedrawState::WaitingForEstimatedVBlankAndQueued(_) => unreachable!(),
+            RedrawState::WaitingForEstimatedVBlankAndQueued(token) => {
+                niri.event_loop.remove(token);
+            }
         }
 
         output_state.frame_callback_sequence = output_state.frame_callback_sequence.wrapping_add(1);
