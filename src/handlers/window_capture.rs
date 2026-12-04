@@ -186,7 +186,7 @@ impl State {
         // Dropping the session sends `stopped`.
         self.niri
             .image_copy_sessions
-            .retain(|s| !(s.session == *session));
+            .retain(|s| s.session != *session);
     }
 
     /// Renders a minimized window offscreen into the session's waiting frame, which must not be
