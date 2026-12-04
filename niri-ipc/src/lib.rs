@@ -364,6 +364,24 @@ pub enum Action {
         #[cfg_attr(feature = "clap", arg(long))]
         output: String,
     },
+    /// Fade every output to black and keep it black.
+    ///
+    /// The session veil is drawn above everything, the session lock included. It lifts on its
+    /// own after a wake once every output has flipped, after a capped time awake, or at
+    /// `VeilIn`. A request while black or fading out is a no-op.
+    #[cfg_attr(
+        feature = "clap",
+        clap(about = "Fade every output to black and keep it black")
+    )]
+    VeilOut {},
+    /// Fade the session veil in now.
+    ///
+    /// At startup it is the shell's word that its bar is on every output: the veil still waits
+    /// for every output to flip first. Send it once the bar has committed its first buffer on
+    /// every output: under an opaque veil, frame callbacks come only from the one-second fallback
+    /// and there is no presentation feedback.
+    #[cfg_attr(feature = "clap", clap(about = "Fade the session veil in"))]
+    VeilIn {},
     /// Toggle fullscreen on a window.
     #[cfg_attr(
         feature = "clap",
@@ -2379,6 +2397,25 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&restore).unwrap(),
             r#"{"RestoreWindow":{"id":7}}"#
+        );
+    }
+
+    #[test]
+    fn veil_actions_round_trip() {
+        // Celestina sends these exact lines; they must not drift.
+        for (action, line) in [
+            (Action::VeilOut {}, r#"{"Action":{"VeilOut":{}}}"#),
+            (Action::VeilIn {}, r#"{"Action":{"VeilIn":{}}}"#),
+        ] {
+            let request = Request::Action(action);
+            assert_eq!(serde_json::to_string(&request).unwrap(), line);
+            let decoded: Request = serde_json::from_str(line).unwrap();
+            assert_eq!(serde_json::to_string(&decoded).unwrap(), line);
+        }
+        let reply: Reply = Ok(Response::Handled);
+        assert_eq!(
+            serde_json::to_string(&reply).unwrap(),
+            r#"{"Ok":"Handled"}"#
         );
     }
 

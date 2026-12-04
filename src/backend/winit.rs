@@ -292,6 +292,12 @@ impl Winit {
 
         output_state.frame_callback_sequence = output_state.frame_callback_sequence.wrapping_add(1);
 
+        // The host shows what was submitted: that counts as the veil's flip.
+        if rv == RenderResult::Submitted {
+            niri.veil_output_ready(output);
+        }
+        let output_state = niri.output_state.get_mut(output).unwrap();
+
         // FIXME: this should wait until a frame callback from the host compositor, but it redraws
         // right away instead.
         if output_state.unfinished_animations_remain {

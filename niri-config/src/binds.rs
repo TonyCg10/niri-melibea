@@ -239,6 +239,12 @@ pub enum Action {
     /// Forget the rectangle set for an output. IPC-only.
     #[knuffel(skip)]
     ClearMinimizeDropAnchor(String),
+    /// Fade every output to black: the session veil. IPC-only, the shell's to ask for.
+    #[knuffel(skip)]
+    VeilOut,
+    /// Fade the session veil in. IPC-only.
+    #[knuffel(skip)]
+    VeilIn,
     FullscreenWindow,
     #[knuffel(skip)]
     FullscreenWindowById(u64),
@@ -551,6 +557,8 @@ impl From<niri_ipc::Action> for Action {
             niri_ipc::Action::ClearMinimizeDropAnchor { output } => {
                 Self::ClearMinimizeDropAnchor(output)
             }
+            niri_ipc::Action::VeilOut {} => Self::VeilOut,
+            niri_ipc::Action::VeilIn {} => Self::VeilIn,
             niri_ipc::Action::FullscreenWindow { id: None } => Self::FullscreenWindow,
             niri_ipc::Action::FullscreenWindow { id: Some(id) } => Self::FullscreenWindowById(id),
             niri_ipc::Action::ToggleWindowedFullscreen { id: None } => {

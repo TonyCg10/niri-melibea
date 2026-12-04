@@ -32,6 +32,8 @@ The interactive move events sent when `minimize-drop-zone` is set are described 
 
 The minimize shelf event sent when `minimize-shelf` is set is described in [Minimize Shelf](./Configuration:-Minimize-Shelf.md#ipc-event).
 
+The `VeilOut` and `VeilIn` actions are described in [Session Veil](./Configuration:-Session-Veil.md#ipc-actions).
+
 ### Programmatic Access
 
 `niri msg --json` is a thin wrapper over writing and reading to a socket.

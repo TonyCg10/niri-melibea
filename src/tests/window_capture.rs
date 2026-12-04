@@ -27,7 +27,6 @@ use smithay::reexports::wayland_protocols::ext::image_copy_capture::v1::client::
     self, ExtImageCopyCaptureSessionV1,
 };
 use smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_manager_v1::ExtSessionLockManagerV1;
-use smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_v1::ExtSessionLockV1;
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_shm::{self, WlShm};
@@ -1638,7 +1637,5 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, Arc<Mutex<FrameProbe>>> for State {
 delegate_noop!(State: ExtForeignToplevelImageCaptureSourceManagerV1);
 delegate_noop!(State: ExtImageCaptureSourceV1);
 delegate_noop!(State: ExtImageCopyCaptureManagerV1);
-delegate_noop!(State: ExtSessionLockManagerV1);
-delegate_noop!(State: ignore ExtSessionLockV1);
 delegate_noop!(State: ignore WlShm);
 delegate_noop!(State: WlShmPool);

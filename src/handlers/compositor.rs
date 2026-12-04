@@ -320,7 +320,7 @@ impl CompositorHandler for State {
             if let Some(lock_surface) = &state.lock_surface {
                 if lock_surface.wl_surface() == &root_surface {
                     if matches!(self.niri.lock_state, LockState::WaitingForSurfaces { .. }) {
-                        self.niri.maybe_continue_to_locking();
+                        self.maybe_continue_to_locking();
                     } else {
                         self.niri.queue_redraw(&output.clone());
                     }

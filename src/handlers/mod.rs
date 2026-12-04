@@ -76,7 +76,7 @@ use smithay::{
 pub use crate::handlers::xdg_shell::KdeDecorationsModeState;
 use crate::layout::workspace::WorkspaceId;
 use crate::layout::ActivateWindow;
-use crate::niri::{DndIcon, NewClient, State};
+use crate::niri::{DndIcon, LockFade, NewClient, State};
 use crate::protocols::ext_workspace::{self, ExtWorkspaceHandler, ExtWorkspaceManagerState};
 use crate::protocols::foreign_toplevel::{
     self, ForeignToplevelHandler, ForeignToplevelManagerState,
@@ -467,6 +467,8 @@ impl SessionLockHandler for State {
     }
 
     fn unlock(&mut self) {
+        // The lock's last frame fades over the desktop, which takes input at once.
+        self.fade_session_lock(LockFade::Unlock);
         self.niri.unlock();
         self.niri.activate_monitors(&mut self.backend);
         self.niri.notify_activity();
