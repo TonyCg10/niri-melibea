@@ -63,9 +63,10 @@ Taking and releasing the session lock fade instead of cutting.
 
 - **Lock.** When the lock surfaces are ready, niri captures each output and draws that picture over the lock. Over 350 ms it fades out and blurs towards the lock's own backdrop. The blur matches Celestina's lock: a Gaussian of about 1 % of the output's longest side, 19 px on a 1920×1080 output and 39 px on a 3840×2160 one.
 - **Unlock.** niri captures the lock's last frame and fades it out over the desktop in 500 ms, without blur.
-- **Never in the way.** The lock is confirmed, and covers the screen, on its first frame as before; the unlock happens at once. The captured picture holds no input: the lock's prompt, and after an unlock the desktop, take keys and clicks from the first frame of the fade.
-- **Only on the screen.** Screenshots and screencasts never see the captured picture. They show the lock, or the desktop, at once.
-- **Under the veil.** No crossfade starts while the veil is fading out, black, waiting or fading in, or while the monitors are off. `veil-out` and logind's `PrepareForSleep` end a crossfade at once, so the lock alone is on screen when the system sleeps.
+- **Not hidden yet on the first frame.** niri still confirms the lock (`locked`, logind's `LockedHint`) on its first frame, but that frame shows the desktop picture almost opaque over the lock, and the picture takes up to 350 ms to fade. A client that reads `locked` as "the lock is visible" is wrong for those 350 ms. Before sleep the veil covers this: see below.
+- **Never in the way.** The lock and the unlock are not delayed. The captured picture holds no input: the lock's prompt, and after an unlock the desktop, take keys and clicks from the first frame of the fade.
+- **Only on the screen.** Screenshots, screencasts, the screenshot UI and the colour picker never see the captured picture. They show the lock, or the desktop, at once.
+- **Under the veil.** No crossfade starts while the veil is fading out, black, waiting or fading in, or while the monitors are off. `veil-out` and logind's `PrepareForSleep` end a crossfade at once. So do a wake (resume, switching back to niri's VT, powering the monitors on) and powering the monitors off, even with the veil `off`, so a frozen picture never comes back after a sleep. If niri handles `PrepareForSleep` only after the system has slept, the wake ends it.
 - **Reduced motion.** With `animations { off; }` both are cuts.
 
 Both fades use the curve above. `do-screen-transition` keeps its own timing: a 250 ms freeze, then a linear 500 ms fade.
