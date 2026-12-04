@@ -257,3 +257,30 @@ fn a_suspended_window_is_not_focused_while_the_overview_is_open() {
     assert_eq!(f.niri().keyboard_focus.surface(), None);
     assert!(is_focused(&mut f, id));
 }
+
+#[test]
+fn a_suspended_window_does_not_grab_the_mouse() {
+    let config = Config::parse_mem("window-rule { grab-mouse-when-focused true; }").unwrap();
+    let mut f = Fixture::with_config(config);
+    f.add_output(1, (1920, 1080));
+    let client = f.add_client();
+    map_window(&mut f, client);
+    let id = only_window_id(&mut f);
+    f.niri_state().update_keyboard_focus();
+    let far = Point::from((1900., 1000.));
+    // Focused and not suspended, the window keeps the pointer inside it.
+    assert_ne!(
+        f.niri_state().maybe_clamp_to_window_grabbing_mouse(far),
+        far
+    );
+
+    set_suspended(&mut f, id, true);
+    f.double_roundtrip(client);
+    f.niri_state().update_keyboard_focus();
+
+    assert!(is_focused(&mut f, id));
+    assert_eq!(
+        f.niri_state().maybe_clamp_to_window_grabbing_mouse(far),
+        far
+    );
+}

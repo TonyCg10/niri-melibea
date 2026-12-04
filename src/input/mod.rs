@@ -3250,7 +3250,8 @@ impl State {
         let Some((win, output)) = self.niri.layout.focus_with_output() else {
             return pos;
         };
-        if win.rules().grab_mouse_when_focused != Some(true) {
+        // A suspended window keeps layout focus but takes no input: it holds no pointer.
+        if win.rules().grab_mouse_when_focused != Some(true) || win.is_suspended() {
             return pos;
         }
         if self.niri.layout.interactive_move_is_moving() {
