@@ -225,7 +225,14 @@ impl State {
             .niri
             .layout
             .find_window_and_output_mut(&surface)
-            .is_some_and(|(mapped, _)| mapped.set_suspended(suspended));
+            .is_some_and(|(mapped, _)| {
+                let changed = mapped.set_suspended(suspended);
+                // Melibea: a ping left pending while suspended gets a fresh timeout.
+                if changed && !suspended {
+                    ping::restart(mapped.toplevel(), get_monotonic_time());
+                }
+                changed
+            });
         if !changed {
             return;
         }
@@ -1428,7 +1435,7 @@ impl State {
             }
             Action::CloseWindow => {
                 if let Some(mapped) = self.niri.layout.focus() {
-                    ping::request_close(mapped.toplevel());
+                    ping::request_close(mapped);
                 }
             }
             Action::CloseWindowById(id) => {
@@ -1440,12 +1447,12 @@ impl State {
                     .map(|mapped| mapped.window.clone());
                 if let Some(window) = minimized {
                     for mapped in self.niri.layout.minimized_group_windows(&window) {
-                        ping::request_close(mapped.toplevel());
+                        ping::request_close(mapped);
                     }
                 } else if let Some((mapped, _)) =
                     self.niri.find_mapped_output_by_id(MappedId::specific(id))
                 {
-                    ping::request_close(mapped.toplevel());
+                    ping::request_close(mapped);
                 }
             }
             Action::MinimizeWindow => self.act_minimize(None, None),
@@ -3094,10 +3101,8 @@ impl State {
             Action::MruCloseCurrentWindow => {
                 if self.niri.window_mru_ui.is_open() {
                     if let Some(id) = self.niri.window_mru_ui.current_window_id() {
-                        if let Some(w) = self.niri.find_window_by_id(id) {
-                            if let Some(tl) = w.toplevel() {
-                                ping::request_close(tl);
-                            }
+                        if let Some((mapped, _)) = self.niri.find_mapped_output_by_id(id) {
+                            ping::request_close(mapped);
                         }
                     }
                 }

@@ -548,7 +548,7 @@ impl ForeignToplevelHandler for State {
 
     fn close(&mut self, wl_surface: WlSurface) {
         if let Some((mapped, _)) = self.niri.layout.find_window_and_output(&wl_surface) {
-            ping::request_close(mapped.toplevel());
+            ping::request_close(mapped);
         }
     }
 

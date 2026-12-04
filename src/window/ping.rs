@@ -9,6 +9,7 @@ use smithay::wayland::shell::PingError;
 
 use crate::niri::State;
 use crate::utils::get_monotonic_time;
+use crate::window::Mapped;
 
 /// How often the focused client is pinged.
 pub const PING_INTERVAL: Duration = Duration::from_secs(2);
@@ -58,6 +59,15 @@ impl PingState {
     pub fn is_unresponsive(&self) -> bool {
         self.unresponsive
     }
+
+    /// Starts the pending ping's timeout over from `now` and clears the flag, for a client that
+    /// could not answer for a reason of its own (suspended, or not shown).
+    pub fn restart(&mut self, now: Duration) {
+        if self.pending_since.is_some() {
+            self.pending_since = Some(now);
+        }
+        self.unresponsive = false;
+    }
 }
 
 /// Runs `f` on the client's ping state. `None` if the client is dead.
@@ -101,20 +111,45 @@ pub fn is_unresponsive(toplevel: &ToplevelSurface) -> bool {
     with_state(&toplevel.client(), |state| state.is_unresponsive()).unwrap_or(false)
 }
 
-/// Asks the toplevel to close and pings its client, whether or not a ping is due, so a hung
-/// client that cannot close shows up as unresponsive even when it is not focused.
-pub fn request_close(toplevel: &ToplevelSurface) {
-    toplevel.send_close();
-    ping(&toplevel.client(), get_monotonic_time());
+/// Restarts the timeout of the toplevel's client (see [`PingState::restart`]).
+pub fn restart(toplevel: &ToplevelSurface, now: Duration) {
+    with_state(&toplevel.client(), |state| state.restart(now));
+}
+
+/// Asks the window to close and pings its client, whether or not a ping is due, so a hung client
+/// that cannot close shows up as unresponsive even when it is not focused. A suspended window's
+/// client is not pinged.
+pub fn request_close(mapped: &Mapped) {
+    mapped.toplevel().send_close();
+    if !mapped.is_suspended() {
+        ping(&mapped.toplevel().client(), get_monotonic_time());
+    }
 }
 
 impl State {
     /// Pings the focused window's client when a ping is due, then flags every client whose ping
     /// has gone unanswered for [`PING_TIMEOUT`].
     ///
+    /// While the monitors are off or the session is locked, no window gets frame callbacks, so a
+    /// client waiting for one cannot read its ping: no ping goes out and pending ones do not age.
+    ///
     /// The IPC refresh at the end of the event loop iteration reports any flag change.
     pub fn ping_tick(&mut self, now: Duration) {
+        let hidden = !self.niri.monitors_active || self.niri.is_locked();
         let layout = &self.niri.layout;
+        let windows = || {
+            layout
+                .windows()
+                .map(|(_, mapped)| mapped)
+                .chain(layout.minimized_windows_with_descendants())
+        };
+
+        if hidden {
+            for mapped in windows() {
+                restart(mapped.toplevel(), now);
+            }
+            return;
+        }
 
         if let Some(mapped) = layout.focus().filter(|mapped| !mapped.is_suspended()) {
             let client = mapped.toplevel().client();
@@ -123,8 +158,7 @@ impl State {
             }
         }
 
-        let windows = layout.windows().map(|(_, mapped)| mapped);
-        for mapped in windows.chain(layout.minimized_windows_with_descendants()) {
+        for mapped in windows() {
             check(&mapped.toplevel().client(), now);
         }
     }

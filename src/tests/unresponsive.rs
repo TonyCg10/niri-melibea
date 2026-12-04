@@ -200,14 +200,73 @@ fn suspended_window_is_not_pinged_nor_flagged() {
 
     let t0 = get_monotonic_time();
     tick(&mut f, t0, &[client]);
-    f.niri_state()
-        .run_ipc_action(Action::SetWindowSuspended {
-            id,
-            suspended: true,
-        })
-        .expect("the action answers with a window result");
+    set_suspended(&mut f, id, true);
     tick(&mut f, t0 + secs(5.), &[client]);
     assert!(!is_unresponsive(&mut f, id));
     tick(&mut f, t0 + secs(10.), &[client]);
     assert_eq!(f.client(client).state.pings_seen, 1);
+}
+
+fn set_suspended(f: &mut Fixture, id: u64, suspended: bool) {
+    f.niri_state()
+        .run_ipc_action(Action::SetWindowSuspended { id, suspended })
+        .expect("the action answers with a window result");
+}
+
+#[test]
+fn resumed_window_gets_a_fresh_timeout() {
+    let mut f = fixture();
+    let client = f.add_client();
+    map_window(&mut f, client);
+    let id = window_ids(&mut f)[0];
+    f.client(client).state.hold_pings = true;
+
+    let t0 = get_monotonic_time();
+    tick(&mut f, t0, &[client]);
+    set_suspended(&mut f, id, true);
+    tick(&mut f, t0 + secs(6.), &[client]);
+    // Resumed at about t0: the pending ping times out 5 s after the resume, not at once.
+    set_suspended(&mut f, id, false);
+    let resumed = get_monotonic_time();
+    tick(&mut f, resumed + secs(4.9), &[client]);
+    assert!(!is_unresponsive(&mut f, id));
+    tick(&mut f, resumed + secs(5.), &[client]);
+    assert!(is_unresponsive(&mut f, id));
+}
+
+#[test]
+fn closing_a_suspended_window_does_not_ping() {
+    let mut f = fixture();
+    let client = f.add_client();
+    map_window(&mut f, client);
+    let id = window_ids(&mut f)[0];
+    set_suspended(&mut f, id, true);
+
+    f.niri_state()
+        .run_ipc_action(Action::CloseWindow { id: Some(id) });
+    f.double_roundtrip(client);
+    assert_eq!(f.client(client).state.pings_seen, 0);
+}
+
+#[test]
+fn no_ping_ages_while_the_monitors_are_off() {
+    let mut f = fixture();
+    let client = f.add_client();
+    map_window(&mut f, client);
+    let id = window_ids(&mut f)[0];
+    f.client(client).state.hold_pings = true;
+
+    let t0 = get_monotonic_time();
+    tick(&mut f, t0, &[client]);
+    f.niri().monitors_active = false;
+    tick(&mut f, t0 + secs(4.), &[client]);
+    tick(&mut f, t0 + secs(30.), &[client]);
+    assert!(!is_unresponsive(&mut f, id));
+    assert_eq!(f.client(client).state.pings_seen, 1);
+
+    f.niri().monitors_active = true;
+    tick(&mut f, t0 + secs(34.9), &[client]);
+    assert!(!is_unresponsive(&mut f, id));
+    tick(&mut f, t0 + secs(35.), &[client]);
+    assert!(is_unresponsive(&mut f, id));
 }

@@ -116,10 +116,20 @@ Every 2 s niri pings the `xdg_wm_base` client of the focused window, and it
 pings a window's client at once when it asks that window to close. A client
 that leaves a ping unanswered for 5 s is unresponsive: all of its windows,
 minimized ones included, report `is_unresponsive: true` in their records, and
-the next pong clears the flag. A suspended window is neither pinged nor
-flagged, since whoever suspended it may have frozen its client on purpose.
-Records from a niri without the flag read as `false`. Melibea only reports the flag; it never kills or disconnects the
+the next pong clears the flag. Records from a niri without the flag read as
+`false`. Melibea only reports the flag; it never kills or disconnects the
 client.
+
+A suspended window is neither pinged nor flagged, since whoever suspended it
+may have frozen its client on purpose; on resume a pending ping gets a fresh
+5 s. While the monitors are off or the session is locked no window gets frame
+callbacks, so no ping goes out and pending ones do not age.
+
+Known limits: a client blocked waiting for a frame callback (a vsync game in
+another workspace or minimized) cannot read a ping either, so closing it from
+elsewhere flags it until it is shown again; it does not close meanwhile
+either. X11 windows all belong to `xwayland-satellite`, which keeps answering,
+so a hung X11 application is never flagged.
 
 ## Nested evidence
 
