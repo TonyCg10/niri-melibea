@@ -55,7 +55,9 @@ impl PickColorGrab {
                     target: RenderTarget::Output,
                     xray: None,
                 };
+                data.niri.lock_fades_hidden.set(true);
                 let elements = data.niri.render_to_vec(ctx, &output, false);
+                data.niri.lock_fades_hidden.set(false);
 
                 let mapping = match render_and_download(
                     renderer,

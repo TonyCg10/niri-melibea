@@ -157,6 +157,11 @@ impl ScreenTransition {
         }
     }
 
+    /// Whether only the screen draws it (the lock's fades).
+    pub fn is_screen_only(&self) -> bool {
+        matches!(self.from, Frozen::ScreenOnly { .. })
+    }
+
     pub fn is_done(&self) -> bool {
         self.start_at + self.timing.duration <= self.clock.now_unadjusted()
     }

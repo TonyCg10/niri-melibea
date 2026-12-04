@@ -8,7 +8,7 @@ use niri_ipc::Action;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 
 use super::*;
-use crate::niri::OutputRenderElements;
+use crate::niri::{LockFade, LockState, OutputRenderElements};
 use crate::render_helpers::{RenderCtx, RenderTarget};
 use crate::tests::client::ClientId;
 use crate::ui::veil::VeilPhase;
@@ -299,4 +299,86 @@ fn do_screen_transition_keeps_its_timing() {
         cast,
         transition_elements(&mut f, 1, RenderTarget::Screencast) + 1
     );
+}
+
+// Round 1: the lock state, wakes, monitors and the screenshot UI.
+
+#[test]
+fn a_lock_fade_needs_its_lock_state() {
+    let mut f = fixture();
+    // Unlocked: neither fade.
+    f.niri_state().fade_session_lock(LockFade::Lock);
+    f.niri_state().fade_session_lock(LockFade::Unlock);
+    assert!(!has_transition(&mut f, 1));
+
+    // Waiting for lock surfaces: the lock does not draw yet, so the capture is the desktop. Only
+    // the fade into the lock may start; an unlock fade needs a lock that was confirmed.
+    let id = f.add_client();
+    f.client(id).lock_session();
+    f.roundtrip(id);
+    assert!(matches!(
+        f.niri().lock_state,
+        LockState::WaitingForSurfaces { .. }
+    ));
+    assert!(!f.niri().is_locked());
+    f.niri_state().fade_session_lock(LockFade::Unlock);
+    assert!(!has_transition(&mut f, 1));
+    f.niri_state().fade_session_lock(LockFade::Lock);
+    assert!(has_transition(&mut f, 1));
+
+    // Locked: a late fade into the lock would paint the lock over itself, or worse a stale
+    // desktop over a live lock; it does nothing.
+    lock(&mut f, id);
+    finish_transitions(&mut f);
+    assert!(matches!(f.niri().lock_state, LockState::Locked(_)));
+    f.niri_state().fade_session_lock(LockFade::Lock);
+    assert!(!has_transition(&mut f, 1));
+}
+
+#[test]
+fn a_wake_ends_the_lock_crossfade_with_the_veil_off() {
+    let config = Config::parse_mem("veil { off; }").unwrap();
+    let mut f = fixture_with_config(config);
+    let id = f.add_client();
+    lock(&mut f, id);
+    assert!(has_transition(&mut f, 1));
+
+    // Resume with no veil to cover it: the frozen desktop must not come back over the lock.
+    f.niri().veil_wake();
+    assert!(!has_transition(&mut f, 1));
+    assert!(!has_transition(&mut f, 2));
+}
+
+#[test]
+fn powering_the_monitors_off_ends_the_lock_crossfade() {
+    let mut f = fixture();
+    let id = f.add_client();
+    lock(&mut f, id);
+    assert!(has_transition(&mut f, 1));
+
+    let state = f.niri_state();
+    state.niri.deactivate_monitors(&mut state.backend);
+    assert!(!has_transition(&mut f, 1));
+}
+
+#[test]
+fn the_screenshot_ui_does_not_carry_the_unlock_fade() {
+    let mut f = fixture();
+    let id = f.add_client();
+    lock(&mut f, id);
+    finish_transitions(&mut f);
+    unlock(&mut f, id);
+    assert!(has_transition(&mut f, 1));
+
+    let screen = transition_elements(&mut f, 1, RenderTarget::Output);
+    // While hidden, the screen target draws one element less: the fade.
+    f.niri().lock_fades_hidden.set(true);
+    let without = transition_elements(&mut f, 1, RenderTarget::Output);
+    f.niri().lock_fades_hidden.set(false);
+    assert_eq!(screen, without + 1);
+
+    // Opening the screenshot UI captures without it and leaves the flag down.
+    f.niri_state().open_screenshot_ui(false, None);
+    assert!(f.niri().screenshot_ui.is_open());
+    assert!(!f.niri().lock_fades_hidden.get());
 }

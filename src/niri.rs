@@ -423,6 +423,9 @@ pub struct Niri {
     /// Set while capturing the screen for `do_screen_transition`: that picture must not carry
     /// the veil, which keeps drawing on top of it.
     veil_hidden: Cell<bool>,
+    /// Set while the screenshot UI or the colour picker reads the screen: they keep what they
+    /// read, so the lock's fades stay out of it, as they stay out of screencasts.
+    pub(crate) lock_fades_hidden: Cell<bool>,
 
     // State that we last sent to the logind LockedHint.
     pub locked_hint: Option<bool>,
@@ -604,6 +607,15 @@ pub enum LockState {
     },
     Locking(SessionLocker),
     Locked(ExtSessionLockV1),
+}
+
+/// A fade of the session lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockFade {
+    /// From the desktop into the lock, while niri waits for the lock surfaces.
+    Lock,
+    /// From the lock's last frame to the desktop, when a confirmed lock is released.
+    Unlock,
 }
 
 #[derive(PartialEq, Eq)]
@@ -836,21 +848,30 @@ impl State {
     /// Continues to locking once every output has a lock surface, fading in from the desktop.
     pub fn maybe_continue_to_locking(&mut self) {
         if self.niri.lock_surfaces_ready() {
-            self.fade_session_lock(screen_transition::LOCK, true);
+            self.fade_session_lock(LockFade::Lock);
         }
         self.niri.maybe_continue_to_locking();
     }
 
-    /// Freezes every output's picture for a fade into the session lock (`blur`: towards the lock
-    /// backdrop's blur) or out of it. Nothing under a veil, with the monitors off or with
+    /// Freezes every output's picture for a fade into the session lock (blurring towards the
+    /// lock backdrop's blur) or out of it. Nothing under a veil, with the monitors off or with
     /// animations off.
     ///
     /// The frozen picture is drawn on the screen only and holds no input; the lock or the desktop
     /// under it is live from the first frame.
-    pub fn fade_session_lock(&mut self, timing: Timing, blur: bool) {
+    pub fn fade_session_lock(&mut self, fade: LockFade) {
         if !self.niri.lock_fade_allowed() {
             return;
         }
+        // Each fade belongs to one lock state; anywhere else the picture could be a stale
+        // desktop over a live lock.
+        let (timing, blur) = match (fade, &self.niri.lock_state) {
+            (LockFade::Lock, LockState::WaitingForSurfaces { .. }) => {
+                (screen_transition::LOCK, true)
+            }
+            (LockFade::Unlock, LockState::Locked(_)) => (screen_transition::UNLOCK, false),
+            _ => return,
+        };
         let niri = &mut self.niri;
         self.backend
             .with_primary_renderer(|renderer| niri.freeze_for_lock_fade(renderer, timing, blur));
@@ -2082,10 +2103,12 @@ impl State {
 
         self.niri.update_render_elements(None);
 
-        let Some(screenshots) = self
-            .backend
-            .with_primary_renderer(|renderer| self.niri.capture_screenshots(renderer).collect())
-        else {
+        let Some(screenshots) = self.backend.with_primary_renderer(|renderer| {
+            self.niri.lock_fades_hidden.set(true);
+            let screenshots = self.niri.capture_screenshots(renderer).collect();
+            self.niri.lock_fades_hidden.set(false);
+            screenshots
+        }) else {
             return;
         };
 
@@ -2736,6 +2759,7 @@ impl Niri {
             veil,
             veil_timer: None,
             veil_hidden: Cell::new(false),
+            lock_fades_hidden: Cell::new(false),
 
             screenshot_ui,
             config_error_notification,
@@ -3182,6 +3206,8 @@ impl Niri {
 
         self.monitors_active = false;
         backend.set_monitors_active(false);
+        // Nothing frozen survives a dark screen.
+        self.end_screen_transitions();
     }
 
     pub fn activate_monitors(&mut self, backend: &mut Backend) {
@@ -4515,7 +4541,9 @@ impl Niri {
         // Next, the screen transition texture.
         {
             if let Some(transition) = &state.screen_transition {
-                transition.render(ctx.target, &mut |elem| push(elem.into()));
+                if !(transition.is_screen_only() && self.lock_fades_hidden.get()) {
+                    transition.render(ctx.target, &mut |elem| push(elem.into()));
+                }
             }
         }
 
@@ -6185,7 +6213,7 @@ impl Niri {
                 .event_loop
                 .insert_source(timer, |_, _, state| {
                     trace!("lock deadline expired, continuing");
-                    state.fade_session_lock(screen_transition::LOCK, true);
+                    state.fade_session_lock(LockFade::Lock);
                     state.niri.continue_to_locking();
                     TimeoutAction::Drop
                 })
@@ -6589,6 +6617,9 @@ impl Niri {
 
     /// A wake (resume, session activation, monitors on): hold black until every output flips.
     pub fn veil_wake(&mut self) {
+        // After a sleep or with the monitors off, a frozen picture is stale; with the veil off
+        // nothing else would cover it.
+        self.end_screen_transitions();
         if !self.veil.config().enabled {
             return;
         }
