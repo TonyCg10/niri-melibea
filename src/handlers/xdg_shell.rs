@@ -1375,11 +1375,8 @@ impl State {
 
         target.loc -= get_popup_toplevel_coords(popup);
 
-        // Lock surfaces don't have geometry.
-        let geo_off = Point::new(0., 0.);
-
         // Don't add padding to lock popups.
-        self.position_popup_within_rect(popup, geo_off, target.to_f64(), false);
+        self.position_popup_within_rect(popup, target.to_f64(), false);
     }
 
     fn position_popup_within_rect(
