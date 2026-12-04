@@ -30,7 +30,7 @@ use smithay::wayland::shell::kde::decoration::{KdeDecorationHandler, KdeDecorati
 use smithay::wayland::shell::wlr_layer::{self, Layer};
 use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
 use smithay::wayland::shell::xdg::{
-    PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
+    PopupSurface, PositionerState, ShellClient, ToplevelSurface, XdgShellHandler, XdgShellState,
     XdgToplevelSurfaceData,
 };
 use smithay::wayland::xdg_foreign::{XdgForeignHandler, XdgForeignState};
@@ -46,11 +46,18 @@ use crate::utils::{
     get_monotonic_time, output_matches_name, send_scale_transform, update_tiled_state,
     with_toplevel_role, ResizeEdge,
 };
-use crate::window::{InitialConfigureState, ResolvedWindowRules, Settle, Unmapped, WindowRef};
+use crate::window::{
+    ping, InitialConfigureState, ResolvedWindowRules, Settle, Unmapped, WindowRef,
+};
 
 impl XdgShellHandler for State {
     fn xdg_shell_state(&mut self) -> &mut XdgShellState {
         &mut self.niri.xdg_shell_state
+    }
+
+    // Melibea: the IPC refresh after this dispatch reports a cleared unresponsive flag.
+    fn client_pong(&mut self, client: ShellClient) {
+        ping::pong(&client);
     }
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {

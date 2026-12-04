@@ -110,6 +110,16 @@ damage, size, scale or the options change, so a frozen client costs one cached
 texture per frame. Without the blur shader the unblurred frame is drawn under
 the dim. niri never freezes the client itself; that is the caller's choice.
 
+## Unresponsive windows
+
+Every 2 s niri pings the `xdg_wm_base` client of the focused window, and it
+pings a window's client at once when it asks that window to close. A client
+that leaves a ping unanswered for 5 s is unresponsive: all of its windows,
+minimized ones included, report `is_unresponsive: true` in their records, and
+the next pong clears the flag. Records from a niri without the flag read as
+`false`. Melibea only reports the flag; it never kills or disconnects the
+client.
+
 ## Nested evidence
 
 On 2026-08-15, a nested winit niri opened Kitty id 2. After minimize,

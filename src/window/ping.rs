@@ -7,6 +7,8 @@ use smithay::utils::SERIAL_COUNTER;
 use smithay::wayland::shell::xdg::{ShellClient, ToplevelSurface};
 use smithay::wayland::shell::PingError;
 
+use crate::niri::State;
+
 /// How often the focused client is pinged.
 pub const PING_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -104,6 +106,28 @@ pub fn is_unresponsive(toplevel: &ToplevelSurface) -> bool {
 pub fn request_close(toplevel: &ToplevelSurface, now: Duration) {
     toplevel.send_close();
     ping(&toplevel.client(), now);
+}
+
+impl State {
+    /// Pings the focused window's client when a ping is due, then flags every client whose ping
+    /// has gone unanswered for [`PING_TIMEOUT`].
+    ///
+    /// The IPC refresh at the end of the event loop iteration reports any flag change.
+    pub fn ping_tick(&mut self, now: Duration) {
+        let layout = &self.niri.layout;
+
+        if let Some(mapped) = layout.focus() {
+            let client = mapped.toplevel().client();
+            if with_state(&client, |state| state.due(now)).unwrap_or(false) {
+                ping(&client, now);
+            }
+        }
+
+        let windows = layout.windows().map(|(_, mapped)| mapped);
+        for mapped in windows.chain(layout.minimized_windows_with_descendants()) {
+            check(&mapped.toplevel().client(), now);
+        }
+    }
 }
 
 #[cfg(test)]

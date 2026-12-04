@@ -3012,6 +3012,19 @@ impl Niri {
             )
             .unwrap();
 
+        // Melibea: pings the focused client and flags unresponsive ones. Tests run the tick
+        // themselves at explicit times.
+        #[cfg(not(test))]
+        event_loop
+            .insert_source(
+                Timer::from_duration(Duration::from_secs(1)),
+                |_, _, state| {
+                    state.ping_tick(get_monotonic_time());
+                    TimeoutAction::ToDuration(Duration::from_secs(1))
+                },
+            )
+            .unwrap();
+
         let socket_name = create_wayland_socket.then(|| {
             let socket_source = ListeningSocketSource::new_auto().unwrap();
             let socket_name = socket_source.socket_name().to_os_string();

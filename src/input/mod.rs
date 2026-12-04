@@ -65,7 +65,7 @@ use crate::utils::spawning::{spawn, spawn_sh};
 use crate::utils::transaction::TransactionBlocker;
 use crate::utils::{center, get_monotonic_time, with_toplevel_role, CastSessionId, ResizeEdge};
 use crate::window::mapped::MappedId;
-use crate::window::Mapped;
+use crate::window::{ping, Mapped};
 
 pub mod backend_ext;
 pub mod click_grab;
@@ -1428,7 +1428,7 @@ impl State {
             }
             Action::CloseWindow => {
                 if let Some(mapped) = self.niri.layout.focus() {
-                    mapped.toplevel().send_close();
+                    ping::request_close(mapped.toplevel(), get_monotonic_time());
                 }
             }
             Action::CloseWindowById(id) => {
@@ -1440,12 +1440,12 @@ impl State {
                     .map(|mapped| mapped.window.clone());
                 if let Some(window) = minimized {
                     for mapped in self.niri.layout.minimized_group_windows(&window) {
-                        mapped.toplevel().send_close();
+                        ping::request_close(mapped.toplevel(), get_monotonic_time());
                     }
                 } else if let Some((mapped, _)) =
                     self.niri.find_mapped_output_by_id(MappedId::specific(id))
                 {
-                    mapped.toplevel().send_close();
+                    ping::request_close(mapped.toplevel(), get_monotonic_time());
                 }
             }
             Action::MinimizeWindow => self.act_minimize(None, None),
@@ -3096,7 +3096,7 @@ impl State {
                     if let Some(id) = self.niri.window_mru_ui.current_window_id() {
                         if let Some(w) = self.niri.find_window_by_id(id) {
                             if let Some(tl) = w.toplevel() {
-                                tl.send_close();
+                                ping::request_close(tl, get_monotonic_time());
                             }
                         }
                     }

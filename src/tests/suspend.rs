@@ -20,7 +20,7 @@ fn fixture() -> Fixture {
 }
 
 /// Maps a window for `id` and returns its surface.
-fn map_window(f: &mut Fixture, id: ClientId) -> WlSurface {
+pub(super) fn map_window(f: &mut Fixture, id: ClientId) -> WlSurface {
     let window = f.client(id).create_window();
     let surface = window.surface.clone();
     window.commit();
@@ -35,11 +35,11 @@ fn map_window(f: &mut Fixture, id: ClientId) -> WlSurface {
 }
 
 impl Fixture {
-    fn ipc_window(&mut self, id: u64) -> Option<niri_ipc::Window> {
+    pub(super) fn ipc_window(&mut self, id: u64) -> Option<niri_ipc::Window> {
         self.niri().ipc_server.as_ref()?.window_record(id)
     }
 
-    fn ipc_minimized_window(&mut self, id: u64) -> Option<niri_ipc::MinimizedWindow> {
+    pub(super) fn ipc_minimized_window(&mut self, id: u64) -> Option<niri_ipc::MinimizedWindow> {
         self.niri().ipc_server.as_ref()?.minimized_record(id)
     }
 }

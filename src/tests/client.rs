@@ -74,6 +74,11 @@ pub struct State {
 
     pub windows: Vec<Window>,
     pub layers: Vec<LayerSurface>,
+
+    /// Keep ping serials unanswered in `held_pings` instead of answering at once.
+    pub hold_pings: bool,
+    pub held_pings: Vec<u32>,
+    pub pings_seen: usize,
 }
 
 pub struct Window {
@@ -276,6 +281,9 @@ impl Client {
             ksim: None,
             windows: Vec::new(),
             layers: Vec::new(),
+            hold_pings: false,
+            held_pings: Vec::new(),
+            pings_seen: 0,
         };
 
         Self {
@@ -296,6 +304,15 @@ impl Client {
         if let Some(error) = self.connection.protocol_error() {
             panic!("{error}");
         }
+    }
+
+    /// Answers every held ping.
+    pub fn release_pings(&mut self) {
+        let xdg_wm_base = self.state.xdg_wm_base.as_ref().unwrap();
+        for serial in self.state.held_pings.drain(..) {
+            xdg_wm_base.pong(serial);
+        }
+        self.connection.flush().unwrap();
     }
 
     pub fn send_sync(&self) -> Arc<SyncData> {
@@ -871,7 +888,7 @@ impl Dispatch<WlCompositor, ()> for State {
 
 impl Dispatch<XdgWmBase, ()> for State {
     fn event(
-        _state: &mut Self,
+        state: &mut Self,
         xdg_wm_base: &XdgWmBase,
         event: <XdgWmBase as wayland_client::Proxy>::Event,
         _data: &(),
@@ -880,7 +897,12 @@ impl Dispatch<XdgWmBase, ()> for State {
     ) {
         match event {
             xdg_wm_base::Event::Ping { serial } => {
-                xdg_wm_base.pong(serial);
+                state.pings_seen += 1;
+                if state.hold_pings {
+                    state.held_pings.push(serial);
+                } else {
+                    xdg_wm_base.pong(serial);
+                }
             }
             _ => unreachable!(),
         }

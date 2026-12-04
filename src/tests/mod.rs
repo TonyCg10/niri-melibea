@@ -17,6 +17,7 @@ mod remove_output;
 mod secondary;
 mod suspend;
 mod transactions;
+mod unresponsive;
 mod veil;
 mod virtual_pointer;
 mod window_capture;
