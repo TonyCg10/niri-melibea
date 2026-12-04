@@ -460,6 +460,7 @@ mod tests {
             pid: Some(100),
             is_urgent: false,
             is_suspended: false,
+            is_unresponsive: false,
             focus_timestamp: None,
         }
     }

@@ -873,6 +873,7 @@ fn make_ipc_window(
         is_floating: mapped.is_floating(),
         is_urgent: mapped.is_urgent(),
         is_suspended: mapped.is_suspended(),
+        is_unresponsive: mapped.is_unresponsive(),
         layout,
         focus_timestamp: mapped.get_focus_timestamp().map(Timestamp::from),
     })
@@ -886,6 +887,7 @@ fn make_ipc_minimized_window(mapped: &Mapped) -> niri_ipc::MinimizedWindow {
         pid: mapped.credentials().map(|c| c.pid),
         is_urgent: mapped.is_urgent(),
         is_suspended: mapped.is_suspended(),
+        is_unresponsive: mapped.is_unresponsive(),
         focus_timestamp: mapped.get_focus_timestamp().map(Timestamp::from),
     })
 }
@@ -1080,7 +1082,8 @@ impl State {
             let workspace_id = ws_id.map(|id| id.get());
             let mut changed = ipc_win.workspace_id != workspace_id
                 || ipc_win.is_floating != mapped.is_floating()
-                || ipc_win.is_suspended != mapped.is_suspended();
+                || ipc_win.is_suspended != mapped.is_suspended()
+                || ipc_win.is_unresponsive != mapped.is_unresponsive();
 
             changed |= with_toplevel_role(mapped.toplevel(), |role| {
                 ipc_win.title != role.title || ipc_win.app_id != role.app_id

@@ -1739,6 +1739,11 @@ pub struct Window {
     /// Absent in the output of a niri that predates the flag, which reads as `false`.
     #[serde(default)]
     pub is_suspended: bool,
+    /// Whether the window's client has not answered a ping for 5 s.
+    ///
+    /// Absent from a niri without the flag, which reads as `false`.
+    #[serde(default)]
+    pub is_unresponsive: bool,
     /// Position- and size-related properties of the window.
     pub layout: WindowLayout,
     /// Timestamp when the window was most recently focused.
@@ -1772,6 +1777,11 @@ pub struct MinimizedWindow {
     /// Whether this window is suspended.
     #[serde(default)]
     pub is_suspended: bool,
+    /// Whether the window's client has not answered a ping for 5 s.
+    ///
+    /// Absent from a niri without the flag, which reads as `false`.
+    #[serde(default)]
+    pub is_unresponsive: bool,
     /// Timestamp when the window was most recently focused.
     pub focus_timestamp: Option<Timestamp>,
 }
@@ -2732,6 +2742,22 @@ mod tests {
     fn a_window_from_an_older_niri_is_not_suspended() {
         let window: Window = serde_json::from_str(WINDOW_JSON_WITHOUT_IS_SUSPENDED).unwrap();
         assert!(!window.is_suspended);
+    }
+
+    #[test]
+    fn a_window_from_an_older_niri_is_responsive() {
+        let window: Window = serde_json::from_str(WINDOW_JSON_WITHOUT_IS_SUSPENDED).unwrap();
+        assert!(!window.is_unresponsive);
+    }
+
+    #[test]
+    fn minimized_window_without_the_flag_is_responsive() {
+        let window: MinimizedWindow = serde_json::from_str(
+            r#"{"id": 7, "title": null, "app_id": null, "pid": null, "is_urgent": false,
+                "focus_timestamp": null}"#,
+        )
+        .unwrap();
+        assert!(!window.is_unresponsive);
     }
 
     #[test]

@@ -19,6 +19,8 @@ use crate::utils::with_toplevel_role;
 pub mod mapped;
 pub use mapped::Mapped;
 
+pub mod ping;
+
 pub mod unmapped;
 pub use unmapped::{InitialConfigureState, Settle, Unmapped};
 

@@ -21,7 +21,7 @@ use smithay::wayland::shell::xdg::{
 };
 use wayland_backend::server::Credentials;
 
-use super::{ResolvedWindowRules, WindowRef};
+use super::{ping, ResolvedWindowRules, WindowRef};
 use crate::handlers::KdeDecorationsModeState;
 use crate::layout::{
     ConfigureIntent, InteractiveResizeData, LayoutElement, LayoutElementRenderElement,
@@ -632,6 +632,10 @@ impl Mapped {
 
     pub fn is_suspended(&self) -> bool {
         self.is_suspended
+    }
+
+    pub fn is_unresponsive(&self) -> bool {
+        ping::is_unresponsive(self.toplevel())
     }
 
     /// Sets the suspended flag, returning whether it changed.
