@@ -6537,7 +6537,7 @@ impl Niri {
     pub fn veil_in(&mut self) {
         let now = self.clock.now_unadjusted();
         if self.veil.is_startup_wait() {
-            self.veil.shell_ready(now);
+            self.veil.shell_ready();
         } else {
             self.veil.fade_in_now(now);
         }

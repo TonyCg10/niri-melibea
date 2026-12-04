@@ -164,15 +164,14 @@ impl Veil {
         if !self.config.enabled {
             return;
         }
-        let startup = matches!(self.phase, VeilPhase::Waiting { startup: true, .. });
-        let shell_ready = matches!(
-            self.phase,
+        let (startup, shell_ready) = match self.phase {
             VeilPhase::Waiting {
                 startup: true,
-                shell_ready: true,
+                shell_ready,
                 ..
-            }
-        );
+            } => (true, shell_ready),
+            _ => (false, false),
+        };
         self.phase = VeilPhase::Waiting {
             since: now,
             ready: HashSet::new(),
@@ -193,7 +192,7 @@ impl Veil {
     }
 
     /// The shell's word at startup: its bar is on every output.
-    pub fn shell_ready(&mut self, _now: Duration) {
+    pub fn shell_ready(&mut self) {
         if let VeilPhase::Waiting { shell_ready, .. } = &mut self.phase {
             *shell_ready = true;
         }
@@ -243,10 +242,10 @@ impl Veil {
             VeilPhase::Black { since } => {
                 (now >= *since + c.black_cap).then_some(VeilPhase::FadingIn { start: now })
             }
-            VeilPhase::Waiting { since, .. } => {
-                let due = self.waiting_deadline(*since, outputs);
-                (now >= due).then_some(VeilPhase::FadingIn { start: now })
-            }
+            VeilPhase::Waiting { .. } => self
+                .waiting_deadline(outputs)
+                .filter(|due| now >= *due)
+                .map(|_| VeilPhase::FadingIn { start: now }),
             VeilPhase::FadingIn { start } => (now >= *start + c.into).then_some(VeilPhase::Clear),
         };
         match next {
@@ -259,28 +258,28 @@ impl Veil {
         }
     }
 
-    /// When `Waiting` that began at `since` lets go, with the outputs as they are now.
-    fn waiting_deadline(&self, since: Duration, outputs: &[String]) -> Duration {
+    /// When `Waiting` lets go, with the outputs as they are now; `None` in any other phase.
+    fn waiting_deadline(&self, outputs: &[String]) -> Option<Duration> {
         let VeilPhase::Waiting {
+            since,
             ready,
             shell_ready,
             startup,
-            ..
         } = &self.phase
         else {
-            unreachable!()
+            return None;
         };
         let c = self.config;
-        let timeout = since + c.wait_timeout;
+        let timeout = *since + c.wait_timeout;
         if !outputs.iter().all(|name| ready.contains(name)) {
-            return timeout;
+            return Some(timeout);
         }
-        let all_ready = self.last_ready.unwrap_or(since);
+        let all_ready = self.last_ready.unwrap_or(*since);
         let mut due = all_ready + c.margin;
         if *startup && !*shell_ready {
             due = due.max(all_ready + c.startup_cap);
         }
-        due.min(timeout)
+        Some(due.min(timeout))
     }
 
     /// The next moment `advance` would change the phase without any other call, for a timer.
@@ -288,7 +287,7 @@ impl Veil {
     pub fn next_deadline(&self, outputs: &[String]) -> Option<Duration> {
         match &self.phase {
             VeilPhase::Black { since } => Some(*since + self.config.black_cap),
-            VeilPhase::Waiting { since, .. } => Some(self.waiting_deadline(*since, outputs)),
+            VeilPhase::Waiting { .. } => self.waiting_deadline(outputs),
             VeilPhase::Clear | VeilPhase::FadingOut { .. } | VeilPhase::FadingIn { .. } => None,
         }
     }
@@ -520,13 +519,13 @@ mod tests {
         veil.output_ready(DP1, ms(1000));
         veil.advance(ms(1500), &all);
         assert!(matches!(veil.phase(), VeilPhase::Waiting { .. }));
-        veil.shell_ready(ms(2000));
+        veil.shell_ready();
         assert!(veil.advance(ms(2000), &all));
         assert!(matches!(veil.phase(), VeilPhase::FadingIn { .. }));
 
         // The shell's word before the outputs are ready waits for them.
         let mut veil = Veil::new(VeilConfig::default(), ms(0));
-        veil.shell_ready(ms(100));
+        veil.shell_ready();
         veil.advance(ms(200), &all);
         assert!(matches!(veil.phase(), VeilPhase::Waiting { .. }));
         veil.output_ready(DP1, ms(1000));
