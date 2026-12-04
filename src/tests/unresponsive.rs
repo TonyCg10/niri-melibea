@@ -270,3 +270,20 @@ fn no_ping_ages_while_the_monitors_are_off() {
     tick(&mut f, t0 + secs(35.), &[client]);
     assert!(is_unresponsive(&mut f, id));
 }
+
+#[test]
+fn a_flag_outlives_the_monitors_going_off() {
+    let mut f = fixture();
+    let client = f.add_client();
+    map_window(&mut f, client);
+    let id = window_ids(&mut f)[0];
+    f.client(client).state.hold_pings = true;
+
+    let t0 = get_monotonic_time();
+    tick(&mut f, t0, &[client]);
+    tick(&mut f, t0 + secs(5.), &[client]);
+    assert!(is_unresponsive(&mut f, id));
+    f.niri().monitors_active = false;
+    tick(&mut f, t0 + secs(6.), &[client]);
+    assert!(is_unresponsive(&mut f, id));
+}

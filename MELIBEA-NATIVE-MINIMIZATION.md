@@ -122,8 +122,9 @@ client.
 
 A suspended window is neither pinged nor flagged, since whoever suspended it
 may have frozen its client on purpose; on resume a pending ping gets a fresh
-5 s. While the monitors are off or the session is locked no window gets frame
-callbacks, so no ping goes out and pending ones do not age.
+5 s. While the monitors are off or the session is inactive or locked, windows
+get no frame callbacks, so no ping goes out, pending ones do not age and flags
+stay as they are.
 
 Known limits: a client blocked waiting for a frame callback (a vsync game in
 another workspace or minimized) cannot read a ping either, so closing it from

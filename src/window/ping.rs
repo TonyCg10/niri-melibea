@@ -60,12 +60,18 @@ impl PingState {
         self.unresponsive
     }
 
-    /// Starts the pending ping's timeout over from `now` and clears the flag, for a client that
-    /// could not answer for a reason of its own (suspended, or not shown).
-    pub fn restart(&mut self, now: Duration) {
+    /// Starts the pending ping's timeout over from `now`, for a client that cannot answer while
+    /// it is not shown. The flag stays as it was.
+    pub fn hold(&mut self, now: Duration) {
         if self.pending_since.is_some() {
             self.pending_since = Some(now);
         }
+    }
+
+    /// Like [`hold`](Self::hold), and clears the flag: for a client that was suspended, whose
+    /// silence was not its own.
+    pub fn restart(&mut self, now: Duration) {
+        self.hold(now);
         self.unresponsive = false;
     }
 }
@@ -111,7 +117,8 @@ pub fn is_unresponsive(toplevel: &ToplevelSurface) -> bool {
     with_state(&toplevel.client(), |state| state.is_unresponsive()).unwrap_or(false)
 }
 
-/// Restarts the timeout of the toplevel's client (see [`PingState::restart`]).
+/// Restarts the timeout of the toplevel's client and clears its flag (see
+/// [`PingState::restart`]).
 pub fn restart(toplevel: &ToplevelSurface, now: Duration) {
     with_state(&toplevel.client(), |state| state.restart(now));
 }
@@ -130,12 +137,14 @@ impl State {
     /// Pings the focused window's client when a ping is due, then flags every client whose ping
     /// has gone unanswered for [`PING_TIMEOUT`].
     ///
-    /// While the monitors are off or the session is locked, no window gets frame callbacks, so a
-    /// client waiting for one cannot read its ping: no ping goes out and pending ones do not age.
+    /// While the monitors are off, the session is inactive or locked, windows get no frame
+    /// callbacks, so a client waiting for one cannot read its ping: no ping goes out, pending ones
+    /// do not age and flags stay as they are.
     ///
     /// The IPC refresh at the end of the event loop iteration reports any flag change.
     pub fn ping_tick(&mut self, now: Duration) {
-        let hidden = !self.niri.monitors_active || self.niri.is_locked();
+        let hidden =
+            !self.niri.monitors_active || !self.backend.is_active() || self.niri.is_locked();
         let layout = &self.niri.layout;
         let windows = || {
             layout
@@ -146,7 +155,7 @@ impl State {
 
         if hidden {
             for mapped in windows() {
-                restart(mapped.toplevel(), now);
+                with_state(&mapped.toplevel().client(), |state| state.hold(now));
             }
             return;
         }
