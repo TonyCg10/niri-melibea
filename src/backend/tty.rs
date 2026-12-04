@@ -2040,7 +2040,7 @@ impl Tty {
 
         if surface.gone_since.is_some() {
             // Nothing to show on a held output, but it still has to count as drawn: a skipped
-            // render while the session locks makes niri give up on the lock.
+            // render never marks this output locked, so the session would stay in Locking.
             if niri.is_locked() {
                 // Blank it, so the unlocked frame cannot stay on a link that is still up.
                 if let Err(err) = surface.compositor.clear() {
