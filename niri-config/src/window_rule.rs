@@ -45,6 +45,8 @@ pub struct WindowRule {
     /// it opens once, in the right place, at the right size.
     #[knuffel(child, unwrap(argument))]
     pub settle_ms: Option<u16>,
+    #[knuffel(child, unwrap(argument))]
+    pub on_xdg_activate: Option<OnXdgActivate>,
 
     // Rules applied dynamically.
     /// Whether the window belongs in the floating layer.
@@ -191,6 +193,13 @@ pub struct FloatingPosition {
     pub y: FloatOrInt<-65535, 65535>,
     #[knuffel(property, default)]
     pub relative_to: RelativeTo,
+}
+
+#[derive(knuffel::DecodeScalar, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnXdgActivate {
+    Ignore,
+    SetUrgent,
+    Focus,
 }
 
 #[derive(knuffel::DecodeScalar, Debug, Default, Clone, Copy, PartialEq, Eq)]

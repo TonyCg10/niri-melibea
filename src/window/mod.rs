@@ -1,7 +1,7 @@
 use std::cmp::{max, min};
 
 use niri_config::utils::MergeWith as _;
-use niri_config::window_rule::{Match, WindowRule};
+use niri_config::window_rule::{Match, OnXdgActivate, WindowRule};
 use niri_config::{
     BackgroundEffect, BlockOutFrom, BorderRule, CornerRadius, FloatingPosition, PresetSize,
     ResolvedPopupsRules, ShadowRule, TabIndicatorRule,
@@ -79,6 +79,9 @@ pub struct ResolvedWindowRules {
     /// Whether the window belongs in the floating layer, resolved on every recompute rather
     /// than only at open.
     pub floating: Option<bool>,
+
+    /// What to do on xdg-activation requests.
+    pub on_xdg_activate: Option<OnXdgActivate>,
 
     /// Extra bound on the minimum window width.
     pub min_width: Option<u16>,
@@ -280,6 +283,10 @@ impl ResolvedWindowRules {
 
                 if let Some(x) = rule.settle_ms {
                     resolved.settle_ms = Some(x);
+                }
+
+                if let Some(x) = rule.on_xdg_activate {
+                    resolved.on_xdg_activate = Some(x);
                 }
 
                 if let Some(x) = rule.min_width {

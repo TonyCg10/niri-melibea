@@ -2,7 +2,7 @@
 
 use niri_config::{Config, DropZoneAnchor, DropZoneCorner, MinimizeDropZone};
 use niri_ipc::Action;
-use smithay::backend::input::ButtonState;
+use smithay::backend::input::{ButtonState, InputTime};
 use smithay::desktop::Window;
 use smithay::input::pointer::{
     ButtonEvent, Focus, GrabStartData as PointerGrabStartData, MotionEvent,
@@ -13,7 +13,7 @@ use wayland_client::protocol::wl_surface::WlSurface;
 use super::client::ClientId;
 use super::*;
 use crate::input::move_grab::MoveGrab;
-use crate::input::PointerOrTouchStartData;
+use crate::input::AnyStartData;
 use crate::layout::window_transition::ResolvedTransition;
 
 const BTN_LEFT: u32 = 0x110;
@@ -81,7 +81,7 @@ pub(super) fn drag(f: &mut Fixture, window: &Window, from: (f64, f64), to: (f64,
     let state = f.niri_state();
     let pointer = state.niri.seat.get_pointer().unwrap();
 
-    let start_data = PointerOrTouchStartData::Pointer(PointerGrabStartData {
+    let start_data = AnyStartData::Pointer(PointerGrabStartData {
         focus: None,
         button: BTN_LEFT,
         location: Point::<f64, Logical>::from(from),
@@ -95,7 +95,7 @@ pub(super) fn drag(f: &mut Fixture, window: &Window, from: (f64, f64), to: (f64,
         &MotionEvent {
             location: Point::from(to),
             serial: SERIAL_COUNTER.next_serial(),
-            time: 1,
+            time: InputTime::from_millis(1),
         },
     );
     pointer.frame(state);
@@ -109,7 +109,7 @@ pub(super) fn release(f: &mut Fixture) {
         state,
         &ButtonEvent {
             serial: SERIAL_COUNTER.next_serial(),
-            time: 2,
+            time: InputTime::from_millis(2),
             button: BTN_LEFT,
             state: ButtonState::Released,
         },
@@ -598,7 +598,7 @@ fn a_drop_in_the_zone_is_reported_from_start_to_minimized_end() {
         &MotionEvent {
             location: Point::from((50., 1060.)),
             serial: SERIAL_COUNTER.next_serial(),
-            time: 3,
+            time: InputTime::from_millis(3),
         },
     );
     pointer.frame(state);
