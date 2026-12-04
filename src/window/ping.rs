@@ -116,7 +116,7 @@ impl State {
     pub fn ping_tick(&mut self, now: Duration) {
         let layout = &self.niri.layout;
 
-        if let Some(mapped) = layout.focus() {
+        if let Some(mapped) = layout.focus().filter(|mapped| !mapped.is_suspended()) {
             let client = mapped.toplevel().client();
             if with_state(&client, |state| state.due(now)).unwrap_or(false) {
                 ping(&client, now);

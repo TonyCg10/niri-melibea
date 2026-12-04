@@ -634,8 +634,10 @@ impl Mapped {
         self.is_suspended
     }
 
+    /// Whether the window's client stopped answering pings. A suspended window never is: whoever
+    /// suspended it may have frozen its client on purpose.
     pub fn is_unresponsive(&self) -> bool {
-        ping::is_unresponsive(self.toplevel())
+        !self.is_suspended && ping::is_unresponsive(self.toplevel())
     }
 
     /// Sets the suspended flag, returning whether it changed.

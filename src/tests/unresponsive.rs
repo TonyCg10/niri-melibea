@@ -189,3 +189,25 @@ fn every_window_of_a_client_shares_the_flag() {
     assert!(is_unresponsive(&mut f, ids[0]));
     assert!(is_unresponsive(&mut f, ids[1]));
 }
+
+#[test]
+fn suspended_window_is_not_pinged_nor_flagged() {
+    let mut f = fixture();
+    let client = f.add_client();
+    map_window(&mut f, client);
+    let id = window_ids(&mut f)[0];
+    f.client(client).state.hold_pings = true;
+
+    let t0 = get_monotonic_time();
+    tick(&mut f, t0, &[client]);
+    f.niri_state()
+        .run_ipc_action(Action::SetWindowSuspended {
+            id,
+            suspended: true,
+        })
+        .expect("the action answers with a window result");
+    tick(&mut f, t0 + secs(5.), &[client]);
+    assert!(!is_unresponsive(&mut f, id));
+    tick(&mut f, t0 + secs(10.), &[client]);
+    assert_eq!(f.client(client).state.pings_seen, 1);
+}
